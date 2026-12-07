@@ -132,15 +132,13 @@ test("onEvent: waiting on the rate limiter is reported with how long it took", a
   const mock = createMockFetch();
   mock.get("/a").reply(200, "x");
   const c = collector();
-  const api = createFetch({ fetch: mock.fetch, baseUrl: "https://t.test", rateLimit: { requests: 1, perMs: 80 }, onEvent: c.onEvent });
-  await api("/a");
-  await api("/a");
-  // On a loaded event loop even the FIRST request can cross the 5ms
-  // reporting threshold, so the count is not pinned; what matters is that the
-  // request that had to wait for the window reports a realistic duration.
+  const api = createFetch({ fetch: mock.fetch, baseUrl: "https://t.test", rateLimit: { requests: 1, perMs: 500 }, onEvent: c.onEvent });
+  // Two CONCURRENT calls: the window admits one immediately, so whichever
+  // caller arrives second MUST wait — no reliance on event-loop timing (a
+  // sequential version breaks when the first call itself outlives the window).
+  await Promise.all([api("/a"), api("/a")]);
   const waits = c.of("ratelimit");
-  assert.ok(waits.length >= 1, "at least the second request had to wait");
-  assert.ok(waits.at(-1).waitedMs >= 50, `waited ${waits.at(-1).waitedMs}ms`);
+  assert.ok(waits.some((e) => e.waitedMs >= 150), `expected a real window wait, got ${JSON.stringify(waits.map((e) => e.waitedMs))}`);
 });
 
 test("onEvent: circuit state changes are reported per origin (and your own onStateChange still fires)", async () => {
