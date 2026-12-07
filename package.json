@@ -1,6 +1,6 @@
 {
   "name": "@boy-offi9-inc/reqkit",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Small, composable HTTP helpers \u2014 retry with backoff and Retry-After, timeouts, normalized errors, rate limiter, circuit breaker, response cache, resumable downloads, SSE/NDJSON streams, mock fetch, and an opt-in createFetch. Not a client; works alongside fetch/axios/anything.",
   "main": "./src/index.js",
   "types": "./types/index.d.ts",
@@ -19,7 +19,227 @@
       "types": "./types/index.d.mts",
       "default": "./dist/reqkit.mjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./retry": {
+      "import": {
+        "types": "./types/subpaths/retry.d.mts",
+        "default": "./dist/retry.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/retry.d.ts",
+        "default": "./src/resilience/retry.js"
+      }
+    },
+    "./timeout": {
+      "import": {
+        "types": "./types/subpaths/timeout.d.mts",
+        "default": "./dist/timeout.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/timeout.d.ts",
+        "default": "./src/resilience/timeout.js"
+      }
+    },
+    "./hedge": {
+      "import": {
+        "types": "./types/subpaths/hedge.d.mts",
+        "default": "./dist/hedge.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/hedge.d.ts",
+        "default": "./src/resilience/hedge.js"
+      }
+    },
+    "./limiter": {
+      "import": {
+        "types": "./types/subpaths/limiter.d.mts",
+        "default": "./dist/limiter.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/limiter.d.ts",
+        "default": "./src/resilience/limiter.js"
+      }
+    },
+    "./rate-limiter": {
+      "import": {
+        "types": "./types/subpaths/rate-limiter.d.mts",
+        "default": "./dist/rate-limiter.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/rate-limiter.d.ts",
+        "default": "./src/resilience/rateLimiter.js"
+      }
+    },
+    "./circuit-breaker": {
+      "import": {
+        "types": "./types/subpaths/circuit-breaker.d.mts",
+        "default": "./dist/circuit-breaker.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/circuit-breaker.d.ts",
+        "default": "./src/resilience/circuitBreaker.js"
+      }
+    },
+    "./dedupe": {
+      "import": {
+        "types": "./types/subpaths/dedupe.d.mts",
+        "default": "./dist/dedupe.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/dedupe.d.ts",
+        "default": "./src/resilience/dedupe.js"
+      }
+    },
+    "./retry-after": {
+      "import": {
+        "types": "./types/subpaths/retry-after.d.mts",
+        "default": "./dist/retry-after.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/retry-after.d.ts",
+        "default": "./src/resilience/retryAfterAware.js"
+      }
+    },
+    "./http-error": {
+      "import": {
+        "types": "./types/subpaths/http-error.d.mts",
+        "default": "./dist/http-error.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/http-error.d.ts",
+        "default": "./src/errors/HTTPError.js"
+      }
+    },
+    "./normalize-error": {
+      "import": {
+        "types": "./types/subpaths/normalize-error.d.mts",
+        "default": "./dist/normalize-error.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/normalize-error.d.ts",
+        "default": "./src/errors/normalizeError.js"
+      }
+    },
+    "./create-fetch": {
+      "import": {
+        "types": "./types/subpaths/create-fetch.d.mts",
+        "default": "./dist/create-fetch.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/create-fetch.d.ts",
+        "default": "./src/http/createFetch.js"
+      }
+    },
+    "./build-query": {
+      "import": {
+        "types": "./types/subpaths/build-query.d.mts",
+        "default": "./dist/build-query.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/build-query.d.ts",
+        "default": "./src/http/buildQuery.js"
+      }
+    },
+    "./parse-json-safe": {
+      "import": {
+        "types": "./types/subpaths/parse-json-safe.d.mts",
+        "default": "./dist/parse-json-safe.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/parse-json-safe.d.ts",
+        "default": "./src/http/parseJsonSafe.js"
+      }
+    },
+    "./latency": {
+      "import": {
+        "types": "./types/subpaths/latency.d.mts",
+        "default": "./dist/latency.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/latency.d.ts",
+        "default": "./src/http/latency.js"
+      }
+    },
+    "./cache": {
+      "import": {
+        "types": "./types/subpaths/cache.d.mts",
+        "default": "./dist/cache.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/cache.d.ts",
+        "default": "./src/http/cache/memoryCache.js"
+      }
+    },
+    "./ssrf-guard": {
+      "import": {
+        "types": "./types/subpaths/ssrf-guard.d.mts",
+        "default": "./dist/ssrf-guard.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/ssrf-guard.d.ts",
+        "default": "./src/security/ssrfGuard.js"
+      }
+    },
+    "./download": {
+      "import": {
+        "types": "./types/subpaths/download.d.mts",
+        "default": "./dist/download.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/download.d.ts",
+        "default": "./src/streams/download.js"
+      }
+    },
+    "./progress": {
+      "import": {
+        "types": "./types/subpaths/progress.d.mts",
+        "default": "./dist/progress.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/progress.d.ts",
+        "default": "./src/streams/progress.js"
+      }
+    },
+    "./readers": {
+      "import": {
+        "types": "./types/subpaths/readers.d.mts",
+        "default": "./dist/readers.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/readers.d.ts",
+        "default": "./src/streams/readers.js"
+      }
+    },
+    "./stream-sse": {
+      "import": {
+        "types": "./types/subpaths/stream-sse.d.mts",
+        "default": "./dist/stream-sse.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/stream-sse.d.ts",
+        "default": "./src/streams/streamSSE.js"
+      }
+    },
+    "./paginate": {
+      "import": {
+        "types": "./types/subpaths/paginate.d.mts",
+        "default": "./dist/paginate.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/paginate.d.ts",
+        "default": "./src/pagination/paginate.js"
+      }
+    },
+    "./mock-fetch": {
+      "import": {
+        "types": "./types/subpaths/mock-fetch.d.mts",
+        "default": "./dist/mock-fetch.mjs"
+      },
+      "require": {
+        "types": "./types/subpaths/mock-fetch.d.ts",
+        "default": "./src/testing/createMockFetch.js"
+      }
+    }
   },
   "sideEffects": false,
   "scripts": {
