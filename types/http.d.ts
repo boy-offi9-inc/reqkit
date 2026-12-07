@@ -130,6 +130,15 @@ export interface MemoryCache extends CacheStore {
 
 export function createMemoryCache(opts?: { maxEntries?: number }): MemoryCache;
 
+/** Recent per-origin latency samples for hedging ("auto" delay tuning). */
+export interface LatencyTracker {
+  record(origin: string, durationMs: number): void;
+  percentile(origin: string, p: number): number;
+  count(origin: string): number;
+}
+
+export function createLatencyTracker(): LatencyTracker;
+
 export interface HedgeConfig {
   /** Milliseconds before a backup is sent, or "auto" (default) to use your own recent latency. */
   delayMs?: number | "auto";
