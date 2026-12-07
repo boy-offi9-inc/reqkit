@@ -1,6 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { withProgress, BodyTooLargeError } = require("../../src/streams/progress");
+const { startServer } = require("../helpers/server");
+const { createFetch } = require("../../src");
 
 function fakeStreamedResponse(chunks, contentLength) {
   let i = 0;
@@ -173,4 +175,102 @@ test("withProgress rejects immediately for an already-aborted signal", async () 
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(withProgress(response, undefined, { signal: controller.signal }), (err) => err.name === "AbortError");
+});
+
+
+test("wrapUploadBody reports counting progress for string and stream bodies", async () => {
+  const { wrapUploadBody } = require("../../src");
+  const events = [];
+  const { body, total } = wrapUploadBody("hello upload", (p) => events.push({ ...p }));
+  assert.equal(total, 12);
+  const reader = body.getReader();
+  const chunks = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  assert.equal(Buffer.concat(chunks).toString(), "hello upload");
+  assert.ok(events.length >= 2, `got ${events.length} events`);
+  assert.deepEqual(events.at(-1), { loaded: 12, total: 12, percent: 100 });
+
+  const src = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode("abc")); c.enqueue(new TextEncoder().encode("def")); c.close(); },
+  });
+  const events2 = [];
+  const { body: b2, total: t2 } = wrapUploadBody(src, (p) => events2.push({ ...p }));
+  assert.equal(t2, null);
+  const r2 = b2.getReader();
+  let buf = Buffer.alloc(0);
+  for (;;) {
+    const { done, value } = await r2.read();
+    if (done) break;
+    buf = Buffer.concat([buf, value]);
+  }
+  assert.equal(buf.toString(), "abcdef");
+  assert.equal(events2.at(-1).loaded, 6);
+  assert.equal(events2.at(-1).percent, null);
+});
+
+test("createFetch onUploadProgress reports a real upload to a server", async () => {
+  const srv = await startServer((req, res) => {
+    let n = 0;
+    req.on("data", (c) => (n += c.length));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ received: n, cl: req.headers["content-length"] ?? null }));
+    });
+  });
+  const events = [];
+  try {
+    const api = createFetch({ baseUrl: srv.url, onUploadProgress: (p) => events.push({ ...p }) });
+    const data = await api.json("/upload", { method: "POST", body: "x".repeat(5000) });
+    assert.equal(data.received, 5000);
+    assert.equal(data.cl, "5000", "content-length preserved");
+    assert.ok(events.length >= 2, `got ${events.length} events`);
+    assert.equal(events.at(-1).loaded, 5000);
+    assert.equal(events.at(-1).percent, 100);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("createFetch onUploadProgress refuses FormData bodies loudly", async () => {
+  const srv = await startServer((req, res) => res.end("ok"));
+  try {
+    const api = createFetch({ baseUrl: srv.url, onUploadProgress: () => {} });
+    await assert.rejects(
+      api("/f", { method: "POST", body: new FormData() }),
+      /onUploadProgress cannot count FormData/
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test("createFetch onUploadProgress keeps string bodies retryable", async () => {
+  let n = 0;
+  const srv = await startServer((req, res) => {
+    let received = 0;
+    req.on("data", (c) => (received += c.length));
+    req.on("end", () => {
+      n++;
+      if (n < 2) { res.writeHead(503); res.end(); }
+      else { res.end(JSON.stringify({ received })); }
+    });
+  });
+  const events = [];
+  try {
+    const api = createFetch({
+      baseUrl: srv.url,
+      retry: { baseDelayMs: 1, maxDelayMs: 5, retries: 2 },
+      onUploadProgress: (p) => events.push(p.loaded),
+    });
+    const data = await api.json("/upload", { method: "POST", body: "y".repeat(100), headers: { "idempotency-key": "k1" } });
+    assert.equal(data.received, 100);
+    assert.ok(n >= 2, "retried at least once");
+    assert.ok(events.filter((v) => v === 100).length >= 2, `events: ${events}`);
+  } finally {
+    await srv.close();
+  }
 });

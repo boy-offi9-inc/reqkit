@@ -42,6 +42,20 @@ export interface FetchHookContext {
   init: RequestInit & { headers: Headers };
 }
 
+export interface BeforeRetryContext {
+  url: string;
+  init: RequestInit & { headers: Headers };
+  method: string;
+  /** 2 for the first replayed attempt, 3 for the next, ... */
+  attempt: number;
+  /** The thrown error (reason "error") or the Response (reason "status"). */
+  error?: unknown;
+  response?: Response;
+  reason: "error" | "status";
+  /** Backoff delay that preceded this attempt. */
+  delayMs: number;
+}
+
 export interface CreateFetchDefaults {
   baseUrl?: string;
   headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
@@ -85,6 +99,8 @@ export interface CreateFetchDefaults {
   fetch?: typeof fetch;
   onRequest?: (ctx: FetchHookContext) => void | Promise<void>;
   onResponse?: (ctx: FetchHookContext & { response: Response }) => void | Promise<void>;
+  beforeRetry?: (ctx: BeforeRetryContext) => void | Promise<void>;
+  onUploadProgress?: (progress: import("./streams").UploadProgress) => void;
   /** One callback for everything that happens. Errors thrown by the handler are ignored. */
   onEvent?: (event: FetchEvent) => void | Promise<void>;
 }

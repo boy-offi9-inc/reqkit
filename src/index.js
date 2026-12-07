@@ -5,7 +5,7 @@ const { normalizeError } = require("./errors/normalizeError");
 const { parseJsonSafe } = require("./http/parseJsonSafe");
 const { buildQuery } = require("./http/buildQuery");
 const { retryAfterAware, parseRetryAfter, getWaitMsFromHeaders } = require("./resilience/retryAfterAware");
-const { withProgress, BodyTooLargeError } = require("./streams/progress");
+const { withProgress, BodyTooLargeError, wrapUploadBody } = require("./streams/progress");
 const { withDedupe } = require("./resilience/dedupe");
 const { createLimiter } = require("./resilience/limiter");
 const { createFetch, HTTPError } = require("./http/createFetch");
@@ -35,6 +35,7 @@ module.exports = {
   getWaitMsFromHeaders,
   withProgress,
   BodyTooLargeError,
+  wrapUploadBody,
   withDedupe,
   createLimiter,
   createFetch,

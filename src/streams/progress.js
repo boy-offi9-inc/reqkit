@@ -17,6 +17,98 @@ function cancelQuietly(reader) {
 }
 
 /**
+ * Wraps a request body in a counting stream so upload progress can be
+ * reported as fetch reads it out. Returns the replacement body plus the
+ * known total byte length (null when it can only be known while streaming).
+ *
+ * Supported bodies: string, URLSearchParams, ArrayBuffer/TypedArray (total
+ * known), Blob (total known), ReadableStream (total null). FormData is
+ * REFUSED loudly — its byte length can't be counted without serializing it,
+ * and a silently unreported upload reads as a working progress meter.
+ *
+ * The caller must set `duplex: "half"` on the request init (fetch requires
+ * it once the body is a stream).
+ *
+ * @param {any} body
+ * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} onProgress
+ * @returns {{ body: ReadableStream, total: number | null }}
+ */
+function wrapUploadBody(body, onProgress) {
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    throw new TypeError(
+      "reqkit: onUploadProgress cannot count FormData bodies without serializing them. Build the request with an explicit string/ArrayBuffer/ReadableStream body, or leave onUploadProgress off for this request."
+    );
+  }
+
+  let total = null;
+  let source = null;
+  if (typeof body === "string") {
+    const bytes = new TextEncoder().encode(body);
+    total = bytes.byteLength;
+    source = [bytes];
+  } else if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+    const bytes = new TextEncoder().encode(body.toString());
+    total = bytes.byteLength;
+    source = [bytes];
+  } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    total = bytes.byteLength;
+    source = [bytes];
+  } else if (typeof Blob !== "undefined" && body instanceof Blob) {
+    total = body.size;
+    source = null; // streamed via body.stream() below
+  } else if (body && typeof body.getReader === "function") {
+    source = null; // streamed directly below
+  } else {
+    throw new TypeError(`reqkit: onUploadProgress does not support ${body === null ? "null" : typeof body} bodies.`);
+  }
+
+  let loaded = 0;
+  const report = () => {
+    onProgress({
+      loaded,
+      total,
+      percent: total !== null && total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null,
+    });
+  };
+
+  const upstream = source ? null : typeof Blob !== "undefined" && body instanceof Blob ? body.stream() : body;
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      if (source) {
+        for (const chunk of source) {
+          loaded += chunk.byteLength;
+          controller.enqueue(chunk);
+          report();
+        }
+        report(); // final event at 100% so callers see completion
+        controller.close();
+        return;
+      }
+      const reader = upstream.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          loaded += value.byteLength;
+          controller.enqueue(value);
+          report();
+        }
+        report();
+        controller.close();
+      } catch (err) {
+        try { controller.error(err); } catch { /* already errored */ }
+      } finally {
+        cancelQuietly(reader);
+      }
+    },
+  });
+
+  return { body: stream, total };
+}
+
+/**
  * Reads a fetch Response body while reporting progress, and returns the
  * fully collected bytes as a Uint8Array. Works for any streamed response,
  * not just file downloads — same shape whether it's a media file, a large
@@ -113,4 +205,4 @@ async function withProgress(response, onProgress, opts = {}) {
   return result;
 }
 
-module.exports = { withProgress, BodyTooLargeError };
+module.exports = { withProgress, BodyTooLargeError, wrapUploadBody };
