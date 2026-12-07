@@ -52,6 +52,20 @@ const pages = await limit.map(urls, (url) =>
 
 ## Install
 
+### Import only what you need
+
+Every helper is also a standalone subpath — importing one pays only for that helper and its own internals:
+
+```js
+import { withRetry } from "@boy-offi9-inc/reqkit/retry";        // 17 kB
+import { withTimeout } from "@boy-offi9-inc/reqkit/timeout";    // 3 kB
+import { createCircuitBreaker } from "@boy-offi9-inc/reqkit/circuit-breaker";
+import { createFetch } from "@boy-offi9-inc/reqkit/create-fetch";
+```
+
+Subpaths: `retry`, `timeout`, `hedge`, `limiter`, `rate-limiter`, `circuit-breaker`, `dedupe`, `retry-after`, `http-error`, `normalize-error`, `create-fetch`, `build-query`, `parse-json-safe`, `latency`, `cache`, `ssrf-guard`, `download`, `progress`, `readers`, `stream-sse`, `paginate`, `mock-fetch`. Each ships typed ESM (`dist/*.mjs`) and CommonJS (`src/**`) with generated `.d.ts`/`.d.mts`, verified against the exports map by the test suite.
+
+
 ```bash
 npm install @boy-offi9-inc/reqkit
 ```
