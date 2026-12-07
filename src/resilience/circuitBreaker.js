@@ -38,6 +38,9 @@ function createCircuitBreaker(opts = {}) {
     isFailure = defaultIsFailure,
     onStateChange,
   } = opts;
+  if (!(Number.isInteger(halfOpenMax) && halfOpenMax >= 1)) {
+    throw new TypeError("createCircuitBreaker: `halfOpenMax` must be an integer >= 1 — 0 would let the circuit open but never admit a probe, so it could never close");
+  }
 
   let state = "closed";
   let failures = 0;

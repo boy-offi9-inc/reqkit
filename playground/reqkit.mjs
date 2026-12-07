@@ -372,7 +372,7 @@ const refreshStates = new WeakMap();
 function refreshStateFor(auth) {
   let state = refreshStates.get(auth);
   if (!state) {
-    state = { inflight: null };
+    state = { inflight: null, freshToken: undefined };
     refreshStates.set(auth, state);
   }
   return state;
@@ -608,18 +608,29 @@ function createFetch(defaults = {}) {
   // how many requests were rejected at the same time. If someone else already
   // refreshed (the current token isn't the one we used), just use that.
   async function obtainFreshToken(authCfg, tokenUsed, response, info) {
+    const state = refreshStateFor(authCfg);
     const current = await authCfg.getToken();
     if (current && current !== tokenUsed) {
+      // The token source moved on its own — any memoized refresh result is
+      // stale relative to what getToken now returns.
+      state.freshToken = undefined;
       emitEvent({ type: "auth", ...info, outcome: "reused" });
       return current;
     }
-
-    const state = refreshStateFor(authCfg);
+    // A concurrent 401 whose getToken resolved SLOWLY (after this refresh
+    // already settled) must not start a second refresh: the token we just
+    // obtained is the replacement for exactly this stale token.
+    if (state.freshToken !== undefined) {
+      emitEvent({ type: "auth", ...info, outcome: "reused" });
+      return state.freshToken;
+    }
     if (!state.inflight) {
       state.inflight = (async () => {
         try {
           const out = await authCfg.refresh({ token: tokenUsed, response });
-          return typeof out === "string" && out ? out : await authCfg.getToken();
+          const fresh = typeof out === "string" && out ? out : await authCfg.getToken();
+          state.freshToken = fresh;
+          return fresh;
         } finally {
           state.inflight = null;
         }
@@ -817,7 +828,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
                 ...attemptInit,
                 signal: timeout === false ? undefined : AbortSignal.timeout(timeout),
               };
-              const key = `${finalMethod} ${ctx.url} ${JSON.stringify([...netHeaders.entries()].sort())}`;
+              const key = `${finalMethod} ${ctx.url} ${JSON.stringify([...netHeaders.entries()].sort())} t=${timeout === false ? "off" : timeout}`;
               return sharedFetch(key, ctx.url, sharedInit).then((res) => res.clone());
             },
             timeout === false ? Infinity : timeout,
@@ -1036,7 +1047,11 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     if (useCache) {
       if (response.status === 304 && entry) {
         entry.storedAt = Date.now();
-        await cacheCfg.store.set(key, entry);
+        // A store hiccup must not fail a request whose fresh-enough body
+        // is in hand — every other cache write swallows store errors too.
+        try {
+          await cacheCfg.store.set(key, entry);
+        } catch { /* keep serving the entry we have */ }
         emit("revalidated", ctx.url);
         state.cache = "revalidated";
         await discardBody(response);
@@ -1272,11 +1287,14 @@ function parseRetryAfter(headerValue) {
 // Reset headers come in two flavors: a delta in seconds ("30", the IETF
 // RateLimit-Reset draft, Discord's *-Reset-After) or an absolute epoch
 // (GitHub/Twitter style, seconds or ms). Anything under ~31 years in seconds
-// can't be a real epoch, so treat it as a delta.
+// can't be a real epoch, so treat it as a delta. Only plain decimal numbers
+// count — Number() would happily read "0x10" or "1e3" as a wait time.
 function parseResetMs(value) {
-  if (value === null || value === undefined || String(value).trim() === "") return null;
-  const n = Number(value);
-  if (Number.isNaN(n) || n < 0) return null;
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (raw === "" || !/^\+?\d+(\.\d+)?$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return null;
   if (n < 1e9) return n * 1000;
   const epochMs = n > 4102444800 ? n : n * 1000;
   return Math.max(0, epochMs - Date.now());
@@ -1486,20 +1504,29 @@ async function* paginatePages(fetchPage, opts = {}) {
   let cursor = start;
   let index = 0;
   // Cycle guard: `next === cursor` catches an immediate repeat, but an A->B->A
-  // loop would page forever. Seen cursors are capped so a very long legitimate
-  // walk can't grow memory without bound.
+  // loop would page forever. Structurally-equal object cursors (e.g. a fresh
+  // `{ offset: 0 }` every page) must count as the same cursor, so JSON-able
+  // objects are keyed by content; anything else by identity. The seen set is
+  // capped so a very long legitimate walk can't grow memory without bound.
   const seen = new Map();
   const MAX_SEEN = 10000;
+  const cursorKey = (c) => {
+    if (c !== null && typeof c === "object") {
+      try { return `json:${JSON.stringify(c)}`; } catch { return c; }
+    }
+    return c;
+  };
 
   for (;;) {
     if (index >= maxPages) return;
     signal?.throwIfAborted?.();
 
-    const priorIndex = seen.get(cursor);
+    const key = cursorKey(cursor);
+    const priorIndex = seen.get(key);
     if (priorIndex !== undefined) {
       throw stuckError(`paginate: cursor ${typeof cursor === "string" ? JSON.stringify(cursor.slice(0, 100)) : String(cursor)} was already used at page ${priorIndex} — the pagination is cycling, stopping instead of looping forever`);
     }
-    seen.set(cursor, index);
+    seen.set(key, index);
     if (seen.size > MAX_SEEN) {
       const oldest = seen.keys().next().value;
       seen.delete(oldest);
@@ -1665,6 +1692,9 @@ function createCircuitBreaker(opts = {}) {
     isFailure = defaultIsFailure,
     onStateChange,
   } = opts;
+  if (!(Number.isInteger(halfOpenMax) && halfOpenMax >= 1)) {
+    throw new TypeError("createCircuitBreaker: `halfOpenMax` must be an integer >= 1 — 0 would let the circuit open but never admit a probe, so it could never close");
+  }
 
   let state = "closed";
   let failures = 0;
@@ -1801,6 +1831,7 @@ function keyReplacer(_key, value) {
   // by accident: a JSON payload would have to contain "\u0000ref:" keys to
   // forge a match (possible in principle, absurd in practice — and it only
   // merges two calls whose args LOOK identical).
+  if (value === undefined) return "\u0000undef"; // JSON.stringify drops undefined -> would equal null
   if (typeof value === "bigint") return { "\u0000bigint": String(value) };
   if (typeof value === "function") return { "\u0000ref": identityOf(value) };
   if (value === null || typeof value !== "object") return value;
@@ -1964,7 +1995,14 @@ function withHedge(fn, opts = {}) {
     function scheduleBackup() {
       clearTimeout(timer);
       if (launched > maxHedges) return; // `launched` counts the original too
-      timer = setTimeout(() => launch(), Math.max(0, Number(delayFor(launched)) || 0));
+      let delay;
+      try {
+        delay = Math.max(0, Number(delayFor(launched)) || 0);
+      } catch (error) {
+        // A throwing user delay function must settle the promise, not hang it.
+        return finish(reject, error, -1);
+      }
+      timer = setTimeout(() => launch(), delay);
     }
 
     function launch() {
@@ -1995,7 +2033,14 @@ function withHedge(fn, opts = {}) {
           attempt.done = true;
           pending--;
           if (settled) return discardBody(result); // too late — it lost
-          if (isFailure(result)) {
+          let failed;
+          try {
+            failed = isFailure(result);
+          } catch (error) {
+            // A throwing user predicate must settle the promise, not hang it.
+            return finish(reject, error, -1);
+          }
+          if (failed) {
             if (hasFailedResult) discardBody(failedResult);
             failedResult = result;
             hasFailedResult = true;
@@ -2185,7 +2230,9 @@ function createRateLimiter(opts = {}) {
     let blockMs = null;
     if (retryAfterMs !== null && (response.status === 429 || response.status === 503)) blockMs = retryAfterMs;
     else if (remaining === 0 && resetMs !== null) blockMs = resetMs;
-    if (blockMs !== null) blockedUntil = Math.max(blockedUntil, Date.now() + blockMs);
+    // Cap it: one broken or hostile Retry-After ("999999999999") must not
+    // brick the limiter for years. The request paths cap at 60s too.
+    if (blockMs !== null) blockedUntil = Math.max(blockedUntil, Date.now() + Math.min(blockMs, 60000));
   }
 
   /** acquire → fn() → update(result). Errors thrown by fn propagate (the slot stays spent). */
@@ -2327,6 +2374,7 @@ async function withRetry(fn, opts = {}) {
   // in-flight attempt is cancelled by the deadline through that link.
   let loopSignal = signal;
   let deadlineTimer = null;
+  let callerAbortLink = null;
   if (deadlineAt !== Infinity) {
     const deadlineController = new AbortController();
     deadlineTimer = setTimeout(
@@ -2334,8 +2382,10 @@ async function withRetry(fn, opts = {}) {
       totalDeadlineMs
     );
     if (signal) {
+      const linkCallerAbort = () => deadlineController.abort(signal.reason);
       if (signal.aborted) deadlineController.abort(signal.reason);
-      else signal.addEventListener("abort", () => deadlineController.abort(signal.reason), { once: true });
+      else signal.addEventListener("abort", linkCallerAbort, { once: true });
+      callerAbortLink = linkCallerAbort;
     }
     // Cancel the in-flight attempt itself: the caller gave us the controller
     // owning the signal their fn observes, so the deadline aborts it too.
@@ -2405,21 +2455,37 @@ async function withRetry(fn, opts = {}) {
 
       let result;
       try {
-        result = deadlineAt === Infinity
+        // The caller's signal bounds the attempt even without a deadline: an
+        // uncooperative fn (one that ignores its chances to observe the
+        // signal) must not hold the caller hostage past their abort.
+        const abortRace =
+          loopSignal && !loopSignal.aborted
+            ? [
+                new Promise((_, reject) => {
+                  loopSignal.addEventListener("abort", () => reject(loopSignal.reason), { once: true });
+                }),
+              ]
+            : [];
+        result = deadlineAt === Infinity && abortRace.length === 0
           ? await fn(attempt)
           : await Promise.race([
               fn(attempt),
+              ...(abortRace),
               // The deadline bounds the CALLER's promise, not just dispatches:
               // if the attempt is still in flight (or the fn ignores signals),
               // the caller settles with DeadlineError at the deadline and the
               // abandoned attempt's eventual outcome is discarded. Cooperative
               // fn implementations (they observe the signal createFetch wires
               // in) are genuinely cancelled; uncooperative ones are abandoned.
-              new Promise((_, reject) => {
-                const onDeadline = () => reject(loopSignal.reason);
-                if (loopSignal.aborted) onDeadline();
-                else loopSignal.addEventListener("abort", onDeadline, { once: true });
-              }),
+              ...(deadlineAt === Infinity
+                ? []
+                : [
+                    new Promise((_, reject) => {
+                      const onDeadline = () => reject(loopSignal.reason);
+                      if (loopSignal.aborted) onDeadline();
+                      else loopSignal.addEventListener("abort", onDeadline, { once: true });
+                    }),
+                  ]),
             ]);
       } catch (err) {
         // A deadline abort during an attempt is terminal — never retried.
@@ -2462,16 +2528,23 @@ async function withRetry(fn, opts = {}) {
     }
   } finally {
     if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    // Don't leak a listener on a long-lived caller signal (createFetch reuses
+    // one signal across every request) — one withRetry call, one listener.
+    if (callerAbortLink && signal) signal.removeEventListener("abort", callerAbortLink);
   }
 }
 
-// The loop's terminal error: a caller abort surfaces as the caller's own
-// reason (plain AbortError); a deadline surfaces as DeadlineError.
+// The loop's terminal error: the caller's abort reason surfaces as-is (Error
+// or not — what they passed to abort() is what they get back), a deadline
+// surfaces as DeadlineError, and only a bare abort() falls back to the
+// retry-internal AbortError with the last failure attached.
 function throwReasonOr(reason, fallback) {
-  if (reason !== undefined && reason !== null && reason.name === "DeadlineError") throw reason;
-  if (reason !== undefined && reason !== null && reason.name !== "AbortError") {
-    // A caller-provided custom reason (any Error) wins over retry internals.
-    if (reason instanceof Error && reason.name !== "DeadlineError") throw reason;
+  if (reason !== undefined && reason !== null) {
+    if (reason instanceof Error) {
+      if (reason.name !== "AbortError") throw reason; // DeadlineError and custom Errors surface as-is
+    } else {
+      throw reason;
+    }
   }
   throw fallback;
 }
@@ -2817,7 +2890,14 @@ function createSsrfGuard(opts = {}) {
         if (hop === maxRedirects) {
           throw new SSRFBlockedError("too-many-redirects", currentUrl);
         }
-        const nextUrl = new URL(location, currentUrl).href;
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, currentUrl).href;
+        } catch {
+          // Per the fetch spec: an unparseable Location is treated as no
+          // redirect. Fails closed either way — no opaque hop happens.
+          return response;
+        }
         await assertResolvableAllowed(nextUrl);
         // Per the Fetch spec: 303 always becomes GET; 301/302 turn a POST into
         // GET (other methods are preserved). 307/308 keep method and body.
@@ -2924,7 +3004,8 @@ async function downloadResumable(url, opts = {}) {
 
   const report = () => {
     if (onProgress) {
-      onProgress({ loaded, total, percent: total ? Math.min(100, Math.round((loaded / total) * 100)) : null });
+      // A zero-byte body is 100% complete — same semantics as the upload path.
+      onProgress({ loaded, total, percent: total !== null ? (total === 0 ? 100 : Math.min(100, Math.round((loaded / total) * 100))) : null });
     }
   };
 
@@ -3044,7 +3125,10 @@ async function downloadResumable(url, opts = {}) {
       if (signal?.aborted) throw signal.reason ?? err;
       if (!isRetryable(err)) throw err;
 
-      if (loaded > loadedBefore) attempt = 0; // it made progress — doesn't count against the budget
+      if (loaded > loadedBefore) {
+        attempt = 0; // it made progress — doesn't count against the budget
+        rangeRestarts = 0; // and it proved the server CAN speak Range properly
+      }
       if (attempt >= retries) throw err;
 
       let delayMs = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
@@ -3253,6 +3337,19 @@ async function withProgress(response, onProgress, opts = {}) {
   const chunks = [];
   let loaded = 0;
   let finished = false;
+  let lastReported = null;
+  const report = () => {
+    // Skip duplicate reports (the final 100% may coincide with the last chunk).
+    if (lastReported && lastReported.loaded === loaded && lastReported.total === total) return;
+    lastReported = { loaded, total };
+    if (onProgress) {
+      onProgress({
+        loaded,
+        total,
+        percent: total !== null ? (total === 0 ? 100 : Math.min(100, Math.round((loaded / total) * 100))) : null,
+      });
+    }
+  };
 
   try {
     for (;;) {
@@ -3269,14 +3366,10 @@ async function withProgress(response, onProgress, opts = {}) {
         throw new BodyTooLargeError(maxBytes);
       }
 
-      if (onProgress) {
-        onProgress({
-          loaded,
-          total,
-          percent: total ? Math.min(100, Math.round((loaded / total) * 100)) : null,
-        });
-      }
+      report();
     }
+    // A zero-byte body never enters the chunk loop — still report its 100%.
+    report();
     finished = true;
   } finally {
     signal?.removeEventListener("abort", onAbort);
@@ -3726,6 +3819,9 @@ function toBody(body, headers) {
 }
 
 function buildResponse(status, body, extraHeaders) {
+  if (status < 200) {
+    throw new TypeError(`createMockFetch: status ${status} cannot be mocked — the Response constructor rejects 1xx, and real fetch never surfaces them as Response objects either`);
+  }
   const headers = new Headers(extraHeaders || undefined);
   const payload = BODYLESS.has(status) ? null : toBody(body, headers);
   return new Response(payload, { status, headers });
@@ -3858,9 +3954,15 @@ function createMockFetch() {
     };
     calls.push(call);
 
-    const route = routes.find(
-      (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
-    );
+    // Query-specific routes win over bare-pathname routes regardless of
+    // registration order: "/search?q=special" must beat "/search".
+    const route =
+      routes.find(
+        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback) && typeof r.matcher === "string" && r.matcher.includes("?")
+      ) ||
+      routes.find(
+        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
+      );
     if (!route) {
       throw new Error(`createMockFetch: no mock registered for ${method} ${url}`);
     }

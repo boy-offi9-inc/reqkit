@@ -84,7 +84,8 @@ async function downloadResumable(url, opts = {}) {
 
   const report = () => {
     if (onProgress) {
-      onProgress({ loaded, total, percent: total ? Math.min(100, Math.round((loaded / total) * 100)) : null });
+      // A zero-byte body is 100% complete — same semantics as the upload path.
+      onProgress({ loaded, total, percent: total !== null ? (total === 0 ? 100 : Math.min(100, Math.round((loaded / total) * 100))) : null });
     }
   };
 
@@ -204,7 +205,10 @@ async function downloadResumable(url, opts = {}) {
       if (signal?.aborted) throw signal.reason ?? err;
       if (!isRetryable(err)) throw err;
 
-      if (loaded > loadedBefore) attempt = 0; // it made progress — doesn't count against the budget
+      if (loaded > loadedBefore) {
+        attempt = 0; // it made progress — doesn't count against the budget
+        rangeRestarts = 0; // and it proved the server CAN speak Range properly
+      }
       if (attempt >= retries) throw err;
 
       let delayMs = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);

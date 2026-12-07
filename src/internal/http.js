@@ -23,11 +23,14 @@ function parseRetryAfter(headerValue) {
 // Reset headers come in two flavors: a delta in seconds ("30", the IETF
 // RateLimit-Reset draft, Discord's *-Reset-After) or an absolute epoch
 // (GitHub/Twitter style, seconds or ms). Anything under ~31 years in seconds
-// can't be a real epoch, so treat it as a delta.
+// can't be a real epoch, so treat it as a delta. Only plain decimal numbers
+// count — Number() would happily read "0x10" or "1e3" as a wait time.
 function parseResetMs(value) {
-  if (value === null || value === undefined || String(value).trim() === "") return null;
-  const n = Number(value);
-  if (Number.isNaN(n) || n < 0) return null;
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (raw === "" || !/^\+?\d+(\.\d+)?$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return null;
   if (n < 1e9) return n * 1000;
   const epochMs = n > 4102444800 ? n : n * 1000;
   return Math.max(0, epochMs - Date.now());

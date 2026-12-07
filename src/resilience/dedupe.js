@@ -24,6 +24,7 @@ function keyReplacer(_key, value) {
   // by accident: a JSON payload would have to contain "\u0000ref:" keys to
   // forge a match (possible in principle, absurd in practice — and it only
   // merges two calls whose args LOOK identical).
+  if (value === undefined) return "\u0000undef"; // JSON.stringify drops undefined -> would equal null
   if (typeof value === "bigint") return { "\u0000bigint": String(value) };
   if (typeof value === "function") return { "\u0000ref": identityOf(value) };
   if (value === null || typeof value !== "object") return value;

@@ -84,7 +84,9 @@ function createRateLimiter(opts = {}) {
     let blockMs = null;
     if (retryAfterMs !== null && (response.status === 429 || response.status === 503)) blockMs = retryAfterMs;
     else if (remaining === 0 && resetMs !== null) blockMs = resetMs;
-    if (blockMs !== null) blockedUntil = Math.max(blockedUntil, Date.now() + blockMs);
+    // Cap it: one broken or hostile Retry-After ("999999999999") must not
+    // brick the limiter for years. The request paths cap at 60s too.
+    if (blockMs !== null) blockedUntil = Math.max(blockedUntil, Date.now() + Math.min(blockMs, 60000));
   }
 
   /** acquire → fn() → update(result). Errors thrown by fn propagate (the slot stays spent). */

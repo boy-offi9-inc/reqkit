@@ -92,7 +92,14 @@ function withHedge(fn, opts = {}) {
     function scheduleBackup() {
       clearTimeout(timer);
       if (launched > maxHedges) return; // `launched` counts the original too
-      timer = setTimeout(() => launch(), Math.max(0, Number(delayFor(launched)) || 0));
+      let delay;
+      try {
+        delay = Math.max(0, Number(delayFor(launched)) || 0);
+      } catch (error) {
+        // A throwing user delay function must settle the promise, not hang it.
+        return finish(reject, error, -1);
+      }
+      timer = setTimeout(() => launch(), delay);
     }
 
     function launch() {
@@ -123,7 +130,14 @@ function withHedge(fn, opts = {}) {
           attempt.done = true;
           pending--;
           if (settled) return discardBody(result); // too late — it lost
-          if (isFailure(result)) {
+          let failed;
+          try {
+            failed = isFailure(result);
+          } catch (error) {
+            // A throwing user predicate must settle the promise, not hang it.
+            return finish(reject, error, -1);
+          }
+          if (failed) {
             if (hasFailedResult) discardBody(failedResult);
             failedResult = result;
             hasFailedResult = true;

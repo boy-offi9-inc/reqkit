@@ -76,7 +76,7 @@ const refreshStates = new WeakMap();
 function refreshStateFor(auth) {
   let state = refreshStates.get(auth);
   if (!state) {
-    state = { inflight: null };
+    state = { inflight: null, freshToken: undefined };
     refreshStates.set(auth, state);
   }
   return state;
@@ -312,18 +312,29 @@ function createFetch(defaults = {}) {
   // how many requests were rejected at the same time. If someone else already
   // refreshed (the current token isn't the one we used), just use that.
   async function obtainFreshToken(authCfg, tokenUsed, response, info) {
+    const state = refreshStateFor(authCfg);
     const current = await authCfg.getToken();
     if (current && current !== tokenUsed) {
+      // The token source moved on its own — any memoized refresh result is
+      // stale relative to what getToken now returns.
+      state.freshToken = undefined;
       emitEvent({ type: "auth", ...info, outcome: "reused" });
       return current;
     }
-
-    const state = refreshStateFor(authCfg);
+    // A concurrent 401 whose getToken resolved SLOWLY (after this refresh
+    // already settled) must not start a second refresh: the token we just
+    // obtained is the replacement for exactly this stale token.
+    if (state.freshToken !== undefined) {
+      emitEvent({ type: "auth", ...info, outcome: "reused" });
+      return state.freshToken;
+    }
     if (!state.inflight) {
       state.inflight = (async () => {
         try {
           const out = await authCfg.refresh({ token: tokenUsed, response });
-          return typeof out === "string" && out ? out : await authCfg.getToken();
+          const fresh = typeof out === "string" && out ? out : await authCfg.getToken();
+          state.freshToken = fresh;
+          return fresh;
         } finally {
           state.inflight = null;
         }
@@ -521,7 +532,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
                 ...attemptInit,
                 signal: timeout === false ? undefined : AbortSignal.timeout(timeout),
               };
-              const key = `${finalMethod} ${ctx.url} ${JSON.stringify([...netHeaders.entries()].sort())}`;
+              const key = `${finalMethod} ${ctx.url} ${JSON.stringify([...netHeaders.entries()].sort())} t=${timeout === false ? "off" : timeout}`;
               return sharedFetch(key, ctx.url, sharedInit).then((res) => res.clone());
             },
             timeout === false ? Infinity : timeout,
@@ -740,7 +751,11 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     if (useCache) {
       if (response.status === 304 && entry) {
         entry.storedAt = Date.now();
-        await cacheCfg.store.set(key, entry);
+        // A store hiccup must not fail a request whose fresh-enough body
+        // is in hand — every other cache write swallows store errors too.
+        try {
+          await cacheCfg.store.set(key, entry);
+        } catch { /* keep serving the entry we have */ }
         emit("revalidated", ctx.url);
         state.cache = "revalidated";
         await discardBody(response);
