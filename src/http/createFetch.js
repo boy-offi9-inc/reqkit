@@ -160,10 +160,16 @@ function mergeDefaults(base, extra) {
  * @param {typeof fetch} [defaults.fetch=globalThis.fetch]
  * @param {(ctx: {url: string, init: object}) => void | Promise<void>} [defaults.onRequest] -
  *   runs once per call; may mutate ctx.url / ctx.init (e.g. add a header)
- * @param {(ctx: {url: string, init: object, response: Response}) => void | Promise<void>} [defaults.onResponse]
+ * @param {(ctx: {url: string, init: object, response: Response}) => void | Response | Promise<void | Response>}
+ *   [defaults.onResponse] — returning a Response replaces the network one and
+ *   short-circuits the default `throwHttpErrors` behavior.
  * @param {(event: object) => void | Promise<void>} [defaults.onEvent] - receives `{ type, ... }` events:
  *   "request", "attempt", "retry", "response", "error", "cache", "ratelimit", "circuit", "auth".
  *   Errors thrown by the handler are swallowed — logging must never break a request.
+ * @param {(ctx: {url: string, init: object, method: string, attempt: number, error?: any, response?: Response, reason: "error"|"status"}) => void | Promise<void>} [defaults.beforeRetry]
+ *   runs before each REtried attempt (not the first). May mutate `ctx`-shaped
+ *   state via `init` (e.g. refresh a header). A throw here aborts the retry
+ *   loop and surfaces to the caller.
  */
 function createFetch(defaults = {}) {
   const {
@@ -183,6 +189,7 @@ function createFetch(defaults = {}) {
     ssrfGuard,
     onRequest,
     onResponse,
+    beforeRetry,
     onEvent,
   } = defaults;
 
@@ -444,8 +451,10 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     // One trip to the network: rate limit → circuit breaker → per-attempt
     // timeout → fetch, retried per the policy above. `netHeaders` and
     // `netSignal` are parameters so background revalidation can reuse this.
+    // `retryInfo` carries what went wrong last attempt into beforeRetry.
+    let retryInfo = null;
     function network(netHeaders, netSignal) {
-      const attemptOnce = () => {
+      const attemptOnce = async () => {
         if (state.attempts > 0 && streamBodyNeedsReplay) {
           const refusal = new TypeError(
             "reqkit: this request needs a retry, but its body is a one-shot stream that was consumed by the first attempt and cannot be replayed. Buffer the body, pass an Idempotency-Key with retry disabled, or set retry: false."
@@ -454,6 +463,17 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
           throw refusal;
         }
         state.attempts++;
+        if (state.attempts > 1 && beforeRetry) {
+          // Runs after the backoff wait, immediately before the replayed attempt —
+          // mutations to init (e.g. a refreshed header) take effect this attempt.
+          await beforeRetry({
+            url: ctx.url,
+            init: ctx.init,
+            method: finalMethod,
+            attempt: state.attempts,
+            ...(retryInfo || {}),
+          });
+        }
         emitEvent({ type: "attempt", url: ctx.url, method: finalMethod, attempt: state.attempts });
         // A single request: rate limit → per-attempt timeout → fetch. `sig` is what cancels it —
         // the caller's signal normally, or the hedge's own signal when it can lose a race.
@@ -513,6 +533,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
             retries,
             retryStatusCodes: statusCodes || DEFAULT_RETRY_STATUS_CODES,
             onRetry: (err, attempt, delayMs, rctx) => {
+              retryInfo = {
+                error: err ?? undefined,
+                response: rctx && rctx.reason === "result" ? rctx.result : undefined,
+                reason: rctx.reason === "result" ? "status" : "error",
+                delayMs,
+              };
               if (retryRest.onRetry) retryRest.onRetry(err, attempt, delayMs, rctx);
               emitEvent({
                 type: "retry",
@@ -587,7 +613,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
         hedges: state.hedges,
         hedgeWon: state.hedgeWon,
       });
-      if (onResponse) await onResponse({ url: ctx.url, init: ctx.init, response });
+      if (onResponse) {
+        const replaced = await onResponse({ url: ctx.url, init: ctx.init, response });
+        // A hook may answer with its own Response (e.g. a fabricated 200 for a
+        // known-stale status) — that short-circuits the default error throwing.
+        if (replaced instanceof Response) return replaced;
+      }
       if (throwHttpErrors && !response.ok) {
         throw new HTTPError(response, { method: finalMethod, url: ctx.url });
       }
@@ -730,6 +761,11 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     if (error) throw error;
     return data;
   };
+
+  /** Verb shorthands: `request.get(url, init)`, `request.post(url, init)`, … */
+  for (const verb of ["get", "post", "put", "patch", "delete", "head", "options"]) {
+    request[verb] = (input, init = {}) => request(input, { ...init, method: verb.toUpperCase() });
+  }
 
   /** A new fetch with these defaults merged over the current ones (headers and retry are merged, the rest replaced). */
   request.extend = (overrides = {}) =>
