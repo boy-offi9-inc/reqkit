@@ -1,6 +1,6 @@
 {
   "name": "@boy-offi9-inc/reqkit",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Small, composable HTTP helpers \u2014 retry with backoff and Retry-After, timeouts, normalized errors, rate limiter, circuit breaker, response cache, resumable downloads, SSE/NDJSON streams, mock fetch, and an opt-in createFetch. Not a client; works alongside fetch/axios/anything.",
   "main": "./src/index.js",
   "types": "./types/index.d.ts",
@@ -247,8 +247,10 @@
     "test": "node --test",
     "typecheck": "tsc -p tsconfig.json",
     "smoke": "node smoke/run.mjs",
-    "check": "npm run build && npm test && npm run typecheck && npm run smoke",
-    "prepublishOnly": "npm run check"
+    "check": "npm run build && npm test && npm run typecheck && npm run smoke && npm run size",
+    "prepublishOnly": "npm run check",
+    "size": "node scripts/check-size.js",
+    "receipts": "node scripts/receipts.js"
   },
   "keywords": [
     "http",
