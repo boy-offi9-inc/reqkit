@@ -17,6 +17,8 @@ export interface CalculateDelayInfo {
 }
 
 export interface RetryOptions {
+  /** The AbortController whose signal the in-flight attempt observes; aborted on the deadline. */
+  fnSignal?: { abort(reason?: any): void; signal: AbortSignal };
   /** Max retries after the first try. Infinity is fine together with maxRetryTime. Default 3. */
   retries?: number;
   /** Default 300. */
