@@ -463,7 +463,7 @@ function mergeDefaults(base, extra) {
  * @param {(event: object) => void | Promise<void>} [defaults.onEvent] - receives `{ type, ... }` events:
  *   "request", "attempt", "retry", "response", "error", "cache", "ratelimit", "circuit", "auth".
  *   Errors thrown by the handler are swallowed — logging must never break a request.
- * @param {(ctx: {url: string, init: object, method: string, attempt: number, error?: any, response?: Response, reason: "error"|"status"}) => void | Promise<void>} [defaults.beforeRetry]
+ * @param {(ctx: {url: string, init: object, method: string, attempt: number, error?: any, response?: Response, reason: "error"|"status"|"auth-refresh", delayMs?: number}) => void | Promise<void>} [defaults.beforeRetry]
  *   runs before each REtried attempt (not the first). May mutate `ctx`-shaped
  *   state via `init` (e.g. refresh a header). A throw here aborts the retry
  *   loop and surfaces to the caller.
@@ -796,8 +796,13 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
               if (onUploadProgress && ctx.init.body != null) {
                 // A fresh counting stream per attempt: string/buffer/Blob bodies
                 // stay replayable, so retries keep working with upload progress.
-                const { body: wrapped, total } = wrapUploadBody(ctx.init.body, onUploadProgress);
+                const { body: wrapped, total, contentType } = wrapUploadBody(ctx.init.body, onUploadProgress);
                 attemptInit = { ...attemptInit, body: wrapped, duplex: "half" };
+                // A stream body disables fetch's auto content-type — restore what
+                // fetch would have set (URLSearchParams, string, Blob.type).
+                if (contentType && !netHeaders.has("content-type")) {
+                  try { netHeaders.set("content-type", contentType); } catch { /* immutable — skip */ }
+                }
                 // The total is known up front — keep the header the stream would otherwise cost us.
                 if (total !== null && !netHeaders.has("content-length")) {
                   try { netHeaders.set("content-length", String(total)); } catch { /* immutable — skip */ }
@@ -1008,6 +1013,9 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
         finalHeaders.set(authHeader, formatToken(fresh));
         entry = null; // belongs to the old token's cache key
         if (useCache) key = cacheKey(finalMethod, ctx.url, finalHeaders);
+        // The replay is not a retry of a failure: give beforeRetry an honest
+        // context instead of leaving reason/error/delayMs undefined.
+        retryInfo = { reason: "auth-refresh", response };
         try {
           response = await network(finalHeaders, networkSignal);
         } catch (err) {
@@ -1477,10 +1485,25 @@ async function* paginatePages(fetchPage, opts = {}) {
   const { start, maxPages = Infinity, signal } = opts;
   let cursor = start;
   let index = 0;
+  // Cycle guard: `next === cursor` catches an immediate repeat, but an A->B->A
+  // loop would page forever. Seen cursors are capped so a very long legitimate
+  // walk can't grow memory without bound.
+  const seen = new Map();
+  const MAX_SEEN = 10000;
 
   for (;;) {
     if (index >= maxPages) return;
     signal?.throwIfAborted?.();
+
+    const priorIndex = seen.get(cursor);
+    if (priorIndex !== undefined) {
+      throw stuckError(`paginate: cursor ${typeof cursor === "string" ? JSON.stringify(cursor.slice(0, 100)) : String(cursor)} was already used at page ${priorIndex} — the pagination is cycling, stopping instead of looping forever`);
+    }
+    seen.set(cursor, index);
+    if (seen.size > MAX_SEEN) {
+      const oldest = seen.keys().next().value;
+      seen.delete(oldest);
+    }
 
     const result = await fetchPage(cursor, { index, signal });
     if (!result || !Array.isArray(result.items)) {
@@ -1560,7 +1583,15 @@ async function* paginateLinks(request, url, opts = {}) {
   const { getItems = defaultGetItems, init = {}, signal } = opts;
 
   const allowed = new Set();
-  if (opts.origins) {
+  // An explicit `origins` list is authoritative, INCLUDING an empty one —
+  // `origins: []` means "no origins beyond the first page's own", not "skip
+  // the check" (that would let a server steer credentialed requests anywhere).
+  const originsProvided = opts.origins !== undefined;
+  if (originsProvided) {
+    // The first page's own origin stays allowed unless explicitly excluded —
+    // an empty list means "nothing beyond where I started", not "skip the check".
+    const selfOrigin = getOrigin(url) || getOrigin(request && request.baseUrl);
+    if (selfOrigin) allowed.add(selfOrigin);
     for (const o of opts.origins) {
       const origin = getOrigin(o);
       if (origin) allowed.add(origin);
@@ -1575,7 +1606,7 @@ async function* paginateLinks(request, url, opts = {}) {
     if (!res.ok) throw new HTTPError(res, { method: init.method || "GET", url: pageUrl });
     const items = getItems(await res.json(), res);
     const next = parseLinkHeader(res.headers.get("link"), pageUrl).next;
-    if (next && allowed.size > 0) {
+    if (next && (allowed.size > 0 || originsProvided)) {
       const nextOrigin = getOrigin(next);
       if (nextOrigin !== null && !allowed.has(nextOrigin)) {
         throw Object.assign(
@@ -1766,11 +1797,15 @@ function isPlainObject(value) {
 }
 
 function keyReplacer(_key, value) {
-  if (typeof value === "bigint") return { $bigint: String(value) };
-  if (typeof value === "function") return { $ref: identityOf(value) };
+  // Sentinels are NUL-prefixed so they can't collide with literal user data
+  // by accident: a JSON payload would have to contain "\u0000ref:" keys to
+  // forge a match (possible in principle, absurd in practice — and it only
+  // merges two calls whose args LOOK identical).
+  if (typeof value === "bigint") return { "\u0000bigint": String(value) };
+  if (typeof value === "function") return { "\u0000ref": identityOf(value) };
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value;
-  if (!isPlainObject(value)) return { $ref: identityOf(value) };
+  if (!isPlainObject(value)) return { "\u0000ref": identityOf(value) };
 
   // Sort plain-object keys so {a:1,b:2} and {b:2,a:1} dedupe together.
   const sorted = {};
@@ -2875,6 +2910,17 @@ async function downloadResumable(url, opts = {}) {
   let total = null;
   let validator = null;
   let attempt = 0; // consecutive attempts without progress
+  let rangeRestarts = 0; // bounded: a server that keeps sending nonsense ranges
+
+  const initialHeaders = new Headers(headers || undefined);
+  if (initialHeaders.has("range")) {
+    // Resumable download owns the Range header — a caller-supplied one would
+    // collide with the resume offset and silently duplicate bytes into the
+    // output. Refuse instead of producing corrupt data.
+    throw new TypeError(
+      "downloadResumable: a caller-supplied Range header would collide with the resume offsets this function manages. Pass a plain start via your own fetch if you need a fixed range."
+    );
+  }
 
   const report = () => {
     if (onProgress) {
@@ -2916,9 +2962,27 @@ async function downloadResumable(url, opts = {}) {
         const range = res.status === 206 ? parseContentRange(res.headers.get("content-range")) : null;
         if (!range || range.start !== loaded || encoded) {
           // Server ignored Range, the file changed (If-Range failed), or the
-          // bytes don't line up: discard and restart from the beginning.
+          // bytes don't line up: discard the response and re-request — never
+          // stream THIS body, its bytes start at the wrong offset. Bounded, so
+          // a server that keeps sending nonsense ranges can't loop forever.
+          await res.body?.cancel?.().catch(() => {});
           chunks.length = 0;
           loaded = 0;
+          if (++rangeRestarts > 3) {
+            throw new Error(`downloadResumable: the server keeps sending ranges that don't match the requested offset (gave up after ${rangeRestarts} restarts)`);
+          }
+          continue;
+        }
+      } else if (res.status === 206) {
+        const range = parseContentRange(res.headers.get("content-range"));
+        // A fresh download must start at byte 0 — a 206 that claims otherwise
+        // would silently mis-align every byte we store.
+        if (range && range.start !== 0) {
+          await res.body?.cancel?.().catch(() => {});
+          if (++rangeRestarts > 3) {
+            throw new Error(`downloadResumable: the server keeps sending 206 responses that don't start at byte 0 (gave up after ${rangeRestarts} restarts)`);
+          }
+          continue;
         }
       }
 
@@ -3027,12 +3091,17 @@ function cancelQuietly(reader) {
  * REFUSED loudly — its byte length can't be counted without serializing it,
  * and a silently unreported upload reads as a working progress meter.
  *
+ * For bodies with a derivable Content-Type (string, URLSearchParams, Blob)
+ * the returned `contentType` is what fetch would have set on its own — the
+ * caller must put it on the request, since a stream body disables fetch's
+ * auto content-type.
+ *
  * The caller must set `duplex: "half"` on the request init (fetch requires
  * it once the body is a stream).
  *
  * @param {any} body
  * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} onProgress
- * @returns {{ body: ReadableStream, total: number | null }}
+ * @returns {{ body: ReadableStream, total: number | null, contentType: string | null }}
  */
 function wrapUploadBody(body, onProgress) {
   if (typeof FormData !== "undefined" && body instanceof FormData) {
@@ -3043,14 +3112,17 @@ function wrapUploadBody(body, onProgress) {
 
   let total = null;
   let source = null;
+  let contentType = null;
   if (typeof body === "string") {
     const bytes = new TextEncoder().encode(body);
     total = bytes.byteLength;
     source = [bytes];
+    contentType = "text/plain;charset=UTF-8";
   } else if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
     const bytes = new TextEncoder().encode(body.toString());
     total = bytes.byteLength;
     source = [bytes];
+    contentType = "application/x-www-form-urlencoded;charset=UTF-8";
   } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
     const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
     total = bytes.byteLength;
@@ -3058,6 +3130,7 @@ function wrapUploadBody(body, onProgress) {
   } else if (typeof Blob !== "undefined" && body instanceof Blob) {
     total = body.size;
     source = null; // streamed via body.stream() below
+    contentType = body.type || null;
   } else if (body && typeof body.getReader === "function") {
     source = null; // streamed directly below
   } else {
@@ -3065,48 +3138,61 @@ function wrapUploadBody(body, onProgress) {
   }
 
   let loaded = 0;
+  let lastReported = null;
   const report = () => {
+    // Skip duplicate reports (e.g. the final 100% event already emitted).
+    if (lastReported !== null && lastReported.loaded === loaded && lastReported.total === total) return;
+    lastReported = { loaded, total };
     onProgress({
       loaded,
       total,
-      percent: total !== null && total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null,
+      // An empty body is 100% done the moment it "finishes" — percent null
+      // would read as an unknown-size upload that never completes.
+      percent: total !== null ? (total === 0 ? 100 : Math.min(100, Math.round((loaded / total) * 100))) : null,
     });
   };
 
   const upstream = source ? null : typeof Blob !== "undefined" && body instanceof Blob ? body.stream() : body;
 
   const stream = new ReadableStream({
-    async start(controller) {
+    // Counting happens in `pull`, not `start`: bytes are counted when the
+    // consumer (fetch) actually reads them, so a buffered body no longer
+    // reports 100% before the upload has begun.
+    async pull(controller) {
       if (source) {
-        for (const chunk of source) {
-          loaded += chunk.byteLength;
-          controller.enqueue(chunk);
+        const chunk = source.shift();
+        if (chunk === undefined) {
           report();
+          controller.close();
+          return;
         }
-        report(); // final event at 100% so callers see completion
-        controller.close();
+        loaded += chunk.byteLength;
+        controller.enqueue(chunk);
+        report();
         return;
       }
-      const reader = upstream.getReader();
+      const reader = this.__reader || (this.__reader = upstream.getReader());
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          loaded += value.byteLength;
-          controller.enqueue(value);
+        const res = await reader.read();
+        if (res.done) {
           report();
+          controller.close();
+          return;
         }
+        loaded += res.value.byteLength;
+        controller.enqueue(res.value);
         report();
-        controller.close();
       } catch (err) {
         try { controller.error(err); } catch { /* already errored */ }
-      } finally {
         cancelQuietly(reader);
       }
     },
+    cancel() {
+      if (this.__reader) cancelQuietly(this.__reader);
+    },
   });
 
-  return { body: stream, total };
+  return { body: stream, total, contentType };
 }
 
 /**
@@ -3362,7 +3448,10 @@ async function* readNDJSON(source, opts = {}) {
  * ```
  *
  * @param {Response | ReadableStream | AsyncIterable<Uint8Array>} source
- * @param {{ signal?: AbortSignal, maxLineLength?: number }} [opts] - `maxLineLength` also caps the data of a single event
+ * @param {{ signal?: AbortSignal, maxLineLength?: number, onField?: (meta: { retry?: number, id?: string }) => void }} [opts]
+ *   - `maxLineLength` also caps the data of a single event. `onField` is called the
+ *   moment a `retry:`/`id:` field parses — even when no event is dispatched (per spec,
+ *   `retry:` takes effect as soon as it is seen and persists whether or not data follows).
  */
 async function* readSSE(source, opts = {}) {
   const maxEventLength = opts.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH;
@@ -3395,9 +3484,15 @@ async function* readSSE(source, opts = {}) {
       data.push(value);
     }
     else if (field === "id") {
-      if (!value.includes("\0")) lastId = value;
+      if (!value.includes("\0")) {
+        lastId = value;
+        if (opts.onField) opts.onField({ id: lastId });
+      }
     } else if (field === "retry") {
-      if (/^\d+$/.test(value)) retry = Number(value);
+      if (/^\d+$/.test(value)) {
+        retry = Number(value);
+        if (opts.onField) opts.onField({ retry });
+      }
     }
   }
 }
@@ -3545,7 +3640,11 @@ async function* streamSSE(url, opts = {}) {
       connections++;
       if (onOpen) onOpen({ connections, lastEventId: lastId });
       try {
-        for await (const event of readSSE(res, { signal })) {
+        for await (const event of readSSE(res, { signal, onField: (meta) => {
+          // Per spec, retry: takes effect the moment it parses and persists —
+          // even when the server sends it with no data event after it.
+          if (meta.retry !== undefined) baseDelay = meta.retry;
+        } })) {
           gotEvent = true;
           lastId = event.id;
           if (event.retry !== undefined) baseDelay = event.retry;

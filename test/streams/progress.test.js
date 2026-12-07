@@ -191,7 +191,9 @@ test("wrapUploadBody reports counting progress for string and stream bodies", as
     chunks.push(value);
   }
   assert.equal(Buffer.concat(chunks).toString(), "hello upload");
-  assert.ok(events.length >= 2, `got ${events.length} events`);
+  // Pull-based counting: one event per actual read (a single-chunk body may
+  // legitimately be exactly one accurate event — no pre-buffered 100%).
+  assert.ok(events.length >= 1, `got ${events.length} events`);
   assert.deepEqual(events.at(-1), { loaded: 12, total: 12, percent: 100 });
 
   const src = new ReadableStream({
@@ -227,7 +229,9 @@ test("createFetch onUploadProgress reports a real upload to a server", async () 
     const data = await api.json("/upload", { method: "POST", body: "x".repeat(5000) });
     assert.equal(data.received, 5000);
     assert.equal(data.cl, "5000", "content-length preserved");
-    assert.ok(events.length >= 2, `got ${events.length} events`);
+    // Pull-based: events reflect what the consumer actually read (fetch may
+    // pull a 5 kB body in one chunk — one accurate event is correct).
+    assert.ok(events.length >= 1, `got ${events.length} events`);
     assert.equal(events.at(-1).loaded, 5000);
     assert.equal(events.at(-1).percent, 100);
   } finally {
