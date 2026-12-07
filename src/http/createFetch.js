@@ -167,7 +167,7 @@ function mergeDefaults(base, extra) {
  * @param {(event: object) => void | Promise<void>} [defaults.onEvent] - receives `{ type, ... }` events:
  *   "request", "attempt", "retry", "response", "error", "cache", "ratelimit", "circuit", "auth".
  *   Errors thrown by the handler are swallowed — logging must never break a request.
- * @param {(ctx: {url: string, init: object, method: string, attempt: number, error?: any, response?: Response, reason: "error"|"status"}) => void | Promise<void>} [defaults.beforeRetry]
+ * @param {(ctx: {url: string, init: object, method: string, attempt: number, error?: any, response?: Response, reason: "error"|"status"|"auth-refresh", delayMs?: number}) => void | Promise<void>} [defaults.beforeRetry]
  *   runs before each REtried attempt (not the first). May mutate `ctx`-shaped
  *   state via `init` (e.g. refresh a header). A throw here aborts the retry
  *   loop and surfaces to the caller.
@@ -500,8 +500,13 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
               if (onUploadProgress && ctx.init.body != null) {
                 // A fresh counting stream per attempt: string/buffer/Blob bodies
                 // stay replayable, so retries keep working with upload progress.
-                const { body: wrapped, total } = wrapUploadBody(ctx.init.body, onUploadProgress);
+                const { body: wrapped, total, contentType } = wrapUploadBody(ctx.init.body, onUploadProgress);
                 attemptInit = { ...attemptInit, body: wrapped, duplex: "half" };
+                // A stream body disables fetch's auto content-type — restore what
+                // fetch would have set (URLSearchParams, string, Blob.type).
+                if (contentType && !netHeaders.has("content-type")) {
+                  try { netHeaders.set("content-type", contentType); } catch { /* immutable — skip */ }
+                }
                 // The total is known up front — keep the header the stream would otherwise cost us.
                 if (total !== null && !netHeaders.has("content-length")) {
                   try { netHeaders.set("content-length", String(total)); } catch { /* immutable — skip */ }
@@ -712,6 +717,9 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
         finalHeaders.set(authHeader, formatToken(fresh));
         entry = null; // belongs to the old token's cache key
         if (useCache) key = cacheKey(finalMethod, ctx.url, finalHeaders);
+        // The replay is not a retry of a failure: give beforeRetry an honest
+        // context instead of leaving reason/error/delayMs undefined.
+        retryInfo = { reason: "auth-refresh", response };
         try {
           response = await network(finalHeaders, networkSignal);
         } catch (err) {

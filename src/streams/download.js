@@ -70,6 +70,17 @@ async function downloadResumable(url, opts = {}) {
   let total = null;
   let validator = null;
   let attempt = 0; // consecutive attempts without progress
+  let rangeRestarts = 0; // bounded: a server that keeps sending nonsense ranges
+
+  const initialHeaders = new Headers(headers || undefined);
+  if (initialHeaders.has("range")) {
+    // Resumable download owns the Range header — a caller-supplied one would
+    // collide with the resume offset and silently duplicate bytes into the
+    // output. Refuse instead of producing corrupt data.
+    throw new TypeError(
+      "downloadResumable: a caller-supplied Range header would collide with the resume offsets this function manages. Pass a plain start via your own fetch if you need a fixed range."
+    );
+  }
 
   const report = () => {
     if (onProgress) {
@@ -111,9 +122,27 @@ async function downloadResumable(url, opts = {}) {
         const range = res.status === 206 ? parseContentRange(res.headers.get("content-range")) : null;
         if (!range || range.start !== loaded || encoded) {
           // Server ignored Range, the file changed (If-Range failed), or the
-          // bytes don't line up: discard and restart from the beginning.
+          // bytes don't line up: discard the response and re-request — never
+          // stream THIS body, its bytes start at the wrong offset. Bounded, so
+          // a server that keeps sending nonsense ranges can't loop forever.
+          await res.body?.cancel?.().catch(() => {});
           chunks.length = 0;
           loaded = 0;
+          if (++rangeRestarts > 3) {
+            throw new Error(`downloadResumable: the server keeps sending ranges that don't match the requested offset (gave up after ${rangeRestarts} restarts)`);
+          }
+          continue;
+        }
+      } else if (res.status === 206) {
+        const range = parseContentRange(res.headers.get("content-range"));
+        // A fresh download must start at byte 0 — a 206 that claims otherwise
+        // would silently mis-align every byte we store.
+        if (range && range.start !== 0) {
+          await res.body?.cancel?.().catch(() => {});
+          if (++rangeRestarts > 3) {
+            throw new Error(`downloadResumable: the server keeps sending 206 responses that don't start at byte 0 (gave up after ${rangeRestarts} restarts)`);
+          }
+          continue;
         }
       }
 

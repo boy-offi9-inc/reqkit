@@ -137,7 +137,11 @@ async function* streamSSE(url, opts = {}) {
       connections++;
       if (onOpen) onOpen({ connections, lastEventId: lastId });
       try {
-        for await (const event of readSSE(res, { signal })) {
+        for await (const event of readSSE(res, { signal, onField: (meta) => {
+          // Per spec, retry: takes effect the moment it parses and persists —
+          // even when the server sends it with no data event after it.
+          if (meta.retry !== undefined) baseDelay = meta.retry;
+        } })) {
           gotEvent = true;
           lastId = event.id;
           if (event.retry !== undefined) baseDelay = event.retry;

@@ -150,7 +150,10 @@ async function* readNDJSON(source, opts = {}) {
  * ```
  *
  * @param {Response | ReadableStream | AsyncIterable<Uint8Array>} source
- * @param {{ signal?: AbortSignal, maxLineLength?: number }} [opts] - `maxLineLength` also caps the data of a single event
+ * @param {{ signal?: AbortSignal, maxLineLength?: number, onField?: (meta: { retry?: number, id?: string }) => void }} [opts]
+ *   - `maxLineLength` also caps the data of a single event. `onField` is called the
+ *   moment a `retry:`/`id:` field parses — even when no event is dispatched (per spec,
+ *   `retry:` takes effect as soon as it is seen and persists whether or not data follows).
  */
 async function* readSSE(source, opts = {}) {
   const maxEventLength = opts.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH;
@@ -183,9 +186,15 @@ async function* readSSE(source, opts = {}) {
       data.push(value);
     }
     else if (field === "id") {
-      if (!value.includes("\0")) lastId = value;
+      if (!value.includes("\0")) {
+        lastId = value;
+        if (opts.onField) opts.onField({ id: lastId });
+      }
     } else if (field === "retry") {
-      if (/^\d+$/.test(value)) retry = Number(value);
+      if (/^\d+$/.test(value)) {
+        retry = Number(value);
+        if (opts.onField) opts.onField({ retry });
+      }
     }
   }
 }

@@ -79,10 +79,25 @@ async function* paginatePages(fetchPage, opts = {}) {
   const { start, maxPages = Infinity, signal } = opts;
   let cursor = start;
   let index = 0;
+  // Cycle guard: `next === cursor` catches an immediate repeat, but an A->B->A
+  // loop would page forever. Seen cursors are capped so a very long legitimate
+  // walk can't grow memory without bound.
+  const seen = new Map();
+  const MAX_SEEN = 10000;
 
   for (;;) {
     if (index >= maxPages) return;
     signal?.throwIfAborted?.();
+
+    const priorIndex = seen.get(cursor);
+    if (priorIndex !== undefined) {
+      throw stuckError(`paginate: cursor ${typeof cursor === "string" ? JSON.stringify(cursor.slice(0, 100)) : String(cursor)} was already used at page ${priorIndex} — the pagination is cycling, stopping instead of looping forever`);
+    }
+    seen.set(cursor, index);
+    if (seen.size > MAX_SEEN) {
+      const oldest = seen.keys().next().value;
+      seen.delete(oldest);
+    }
 
     const result = await fetchPage(cursor, { index, signal });
     if (!result || !Array.isArray(result.items)) {
@@ -162,7 +177,15 @@ async function* paginateLinks(request, url, opts = {}) {
   const { getItems = defaultGetItems, init = {}, signal } = opts;
 
   const allowed = new Set();
-  if (opts.origins) {
+  // An explicit `origins` list is authoritative, INCLUDING an empty one —
+  // `origins: []` means "no origins beyond the first page's own", not "skip
+  // the check" (that would let a server steer credentialed requests anywhere).
+  const originsProvided = opts.origins !== undefined;
+  if (originsProvided) {
+    // The first page's own origin stays allowed unless explicitly excluded —
+    // an empty list means "nothing beyond where I started", not "skip the check".
+    const selfOrigin = getOrigin(url) || getOrigin(request && request.baseUrl);
+    if (selfOrigin) allowed.add(selfOrigin);
     for (const o of opts.origins) {
       const origin = getOrigin(o);
       if (origin) allowed.add(origin);
@@ -177,7 +200,7 @@ async function* paginateLinks(request, url, opts = {}) {
     if (!res.ok) throw new HTTPError(res, { method: init.method || "GET", url: pageUrl });
     const items = getItems(await res.json(), res);
     const next = parseLinkHeader(res.headers.get("link"), pageUrl).next;
-    if (next && allowed.size > 0) {
+    if (next && (allowed.size > 0 || originsProvided)) {
       const nextOrigin = getOrigin(next);
       if (nextOrigin !== null && !allowed.has(nextOrigin)) {
         throw Object.assign(

@@ -20,11 +20,15 @@ function isPlainObject(value) {
 }
 
 function keyReplacer(_key, value) {
-  if (typeof value === "bigint") return { $bigint: String(value) };
-  if (typeof value === "function") return { $ref: identityOf(value) };
+  // Sentinels are NUL-prefixed so they can't collide with literal user data
+  // by accident: a JSON payload would have to contain "\u0000ref:" keys to
+  // forge a match (possible in principle, absurd in practice — and it only
+  // merges two calls whose args LOOK identical).
+  if (typeof value === "bigint") return { "\u0000bigint": String(value) };
+  if (typeof value === "function") return { "\u0000ref": identityOf(value) };
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value;
-  if (!isPlainObject(value)) return { $ref: identityOf(value) };
+  if (!isPlainObject(value)) return { "\u0000ref": identityOf(value) };
 
   // Sort plain-object keys so {a:1,b:2} and {b:2,a:1} dedupe together.
   const sorted = {};

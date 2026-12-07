@@ -26,12 +26,17 @@ function cancelQuietly(reader) {
  * REFUSED loudly — its byte length can't be counted without serializing it,
  * and a silently unreported upload reads as a working progress meter.
  *
+ * For bodies with a derivable Content-Type (string, URLSearchParams, Blob)
+ * the returned `contentType` is what fetch would have set on its own — the
+ * caller must put it on the request, since a stream body disables fetch's
+ * auto content-type.
+ *
  * The caller must set `duplex: "half"` on the request init (fetch requires
  * it once the body is a stream).
  *
  * @param {any} body
  * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} onProgress
- * @returns {{ body: ReadableStream, total: number | null }}
+ * @returns {{ body: ReadableStream, total: number | null, contentType: string | null }}
  */
 function wrapUploadBody(body, onProgress) {
   if (typeof FormData !== "undefined" && body instanceof FormData) {
@@ -42,14 +47,17 @@ function wrapUploadBody(body, onProgress) {
 
   let total = null;
   let source = null;
+  let contentType = null;
   if (typeof body === "string") {
     const bytes = new TextEncoder().encode(body);
     total = bytes.byteLength;
     source = [bytes];
+    contentType = "text/plain;charset=UTF-8";
   } else if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
     const bytes = new TextEncoder().encode(body.toString());
     total = bytes.byteLength;
     source = [bytes];
+    contentType = "application/x-www-form-urlencoded;charset=UTF-8";
   } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
     const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
     total = bytes.byteLength;
@@ -57,6 +65,7 @@ function wrapUploadBody(body, onProgress) {
   } else if (typeof Blob !== "undefined" && body instanceof Blob) {
     total = body.size;
     source = null; // streamed via body.stream() below
+    contentType = body.type || null;
   } else if (body && typeof body.getReader === "function") {
     source = null; // streamed directly below
   } else {
@@ -64,48 +73,61 @@ function wrapUploadBody(body, onProgress) {
   }
 
   let loaded = 0;
+  let lastReported = null;
   const report = () => {
+    // Skip duplicate reports (e.g. the final 100% event already emitted).
+    if (lastReported !== null && lastReported.loaded === loaded && lastReported.total === total) return;
+    lastReported = { loaded, total };
     onProgress({
       loaded,
       total,
-      percent: total !== null && total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null,
+      // An empty body is 100% done the moment it "finishes" — percent null
+      // would read as an unknown-size upload that never completes.
+      percent: total !== null ? (total === 0 ? 100 : Math.min(100, Math.round((loaded / total) * 100))) : null,
     });
   };
 
   const upstream = source ? null : typeof Blob !== "undefined" && body instanceof Blob ? body.stream() : body;
 
   const stream = new ReadableStream({
-    async start(controller) {
+    // Counting happens in `pull`, not `start`: bytes are counted when the
+    // consumer (fetch) actually reads them, so a buffered body no longer
+    // reports 100% before the upload has begun.
+    async pull(controller) {
       if (source) {
-        for (const chunk of source) {
-          loaded += chunk.byteLength;
-          controller.enqueue(chunk);
+        const chunk = source.shift();
+        if (chunk === undefined) {
           report();
+          controller.close();
+          return;
         }
-        report(); // final event at 100% so callers see completion
-        controller.close();
+        loaded += chunk.byteLength;
+        controller.enqueue(chunk);
+        report();
         return;
       }
-      const reader = upstream.getReader();
+      const reader = this.__reader || (this.__reader = upstream.getReader());
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          loaded += value.byteLength;
-          controller.enqueue(value);
+        const res = await reader.read();
+        if (res.done) {
           report();
+          controller.close();
+          return;
         }
+        loaded += res.value.byteLength;
+        controller.enqueue(res.value);
         report();
-        controller.close();
       } catch (err) {
         try { controller.error(err); } catch { /* already errored */ }
-      } finally {
         cancelQuietly(reader);
       }
     },
+    cancel() {
+      if (this.__reader) cancelQuietly(this.__reader);
+    },
   });
 
-  return { body: stream, total };
+  return { body: stream, total, contentType };
 }
 
 /**
