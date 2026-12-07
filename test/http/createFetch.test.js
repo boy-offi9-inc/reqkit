@@ -360,3 +360,99 @@ test("createFetch refuses explicitly instead of silently skipping the retry for 
   );
   assert.equal(attempts, 1);
 });
+
+
+test("createFetch verb shorthands send the uppercased method", async () => {
+  const seen = [];
+  const srv = await startServer((req, res) => {
+    seen.push(req.method);
+    res.end("ok");
+  });
+  try {
+    const api = createFetch({ baseUrl: srv.url });
+    await api.get("/a");
+    await api.post("/b");
+    await api.delete("/c");
+    await api.head("/d");
+    assert.deepEqual(seen, ["GET", "POST", "DELETE", "HEAD"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("createFetch beforeRetry runs before each replayed attempt and can mutate init", async () => {
+  const srv = await startServer((req, res) => {
+    if (req.headers["x-attempt"] !== "2") {
+      res.writeHead(503);
+      res.end();
+    } else {
+      res.end("ok");
+    }
+  });
+  const calls = [];
+  try {
+    const api = createFetch({
+      baseUrl: srv.url,
+      retry: { ...FAST, retries: 2 },
+      beforeRetry: async (ctx) => {
+        calls.push({ attempt: ctx.attempt, reason: ctx.reason, status: ctx.response && ctx.response.status });
+        ctx.init.headers.set("x-attempt", String(ctx.attempt));
+      },
+    });
+    const res = await api.get("/a");
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls, [{ attempt: 2, reason: "status", status: 503 }]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("createFetch beforeRetry is not called on a first-try success", async () => {
+  const srv = await startServer((req, res) => res.end("ok"));
+  let calls = 0;
+  try {
+    const api = createFetch({ baseUrl: srv.url, beforeRetry: () => { calls++; } });
+    await api.get("/a");
+    assert.equal(calls, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("createFetch beforeRetry throwing aborts the retry loop with that error", async () => {
+  const srv = await startServer((req, res) => {
+    res.writeHead(503);
+    res.end();
+  });
+  try {
+    const api = createFetch({
+      baseUrl: srv.url,
+      retry: { ...FAST, retries: 3 },
+      beforeRetry: () => {
+        throw new Error("stop from hook");
+      },
+    });
+    await assert.rejects(api.get("/a"), /stop from hook/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("createFetch onResponse may return a replacement Response that short-circuits error throwing", async () => {
+  const srv = await startServer((req, res) => {
+    res.writeHead(503);
+    res.end("down");
+  });
+  try {
+    const api = createFetch({
+      baseUrl: srv.url,
+      retry: false,
+      onResponse: ({ response }) => (response.status === 503 ? new Response("cached", { status: 200 }) : undefined),
+    });
+    const res = await api.get("/a");
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "cached");
+  } finally {
+    await srv.close();
+  }
+});

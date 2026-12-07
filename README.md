@@ -545,6 +545,8 @@ try {
 }
 
 const admin = api.extend({ headers: { "x-role": "admin" } }); // merges over the parent
+
+Verb shorthands are on the instance too: `api.get(url)`, `api.post(url, init)`, `api.put`, `api.patch`, `api.delete`, `api.head`, `api.options` — plus `api.json(url, init)` for the parsed body.
 ```
 
 | Default / per-request option | Default | Description |
@@ -566,7 +568,8 @@ const admin = api.extend({ headers: { "x-role": "admin" } }); // merges over the
 | `throwHttpErrors` | `true` | throw `HTTPError` for non-2xx (`err.status`, `err.response`, `err.url`, `err.method`) |
 | `fetch` | `globalThis.fetch` | swap in undici, node-fetch, a test double... |
 | `onRequest(ctx)` | — | once per call; may mutate `ctx.url` / `ctx.init` (e.g. add a header) |
-| `onResponse(ctx)` | — | once per call, with the final response, before `HTTPError` is thrown |
+| `onResponse(ctx)` | — | once per call, with the final response, before `HTTPError` is thrown. May return a `Response` to replace it (short-circuits `throwHttpErrors`) |
+| `beforeRetry(ctx)` | — | before each replayed attempt, after the backoff wait: `{ url, init, method, attempt, error?, response?, reason, delayMs }`. May mutate `init`; a throw aborts the retry loop |
 | `onEvent(event)` | — | one callback for everything that happens — see [Events and logging](#events-and-logging) |
 
 #### Auth token refresh
