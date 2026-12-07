@@ -185,7 +185,14 @@ function createSsrfGuard(opts = {}) {
         if (hop === maxRedirects) {
           throw new SSRFBlockedError("too-many-redirects", currentUrl);
         }
-        const nextUrl = new URL(location, currentUrl).href;
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, currentUrl).href;
+        } catch {
+          // Per the fetch spec: an unparseable Location is treated as no
+          // redirect. Fails closed either way — no opaque hop happens.
+          return response;
+        }
         await assertResolvableAllowed(nextUrl);
         // Per the Fetch spec: 303 always becomes GET; 301/302 turn a POST into
         // GET (other methods are preserved). 307/308 keep method and body.

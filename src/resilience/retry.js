@@ -109,6 +109,7 @@ async function withRetry(fn, opts = {}) {
   // in-flight attempt is cancelled by the deadline through that link.
   let loopSignal = signal;
   let deadlineTimer = null;
+  let callerAbortLink = null;
   if (deadlineAt !== Infinity) {
     const deadlineController = new AbortController();
     deadlineTimer = setTimeout(
@@ -116,8 +117,10 @@ async function withRetry(fn, opts = {}) {
       totalDeadlineMs
     );
     if (signal) {
+      const linkCallerAbort = () => deadlineController.abort(signal.reason);
       if (signal.aborted) deadlineController.abort(signal.reason);
-      else signal.addEventListener("abort", () => deadlineController.abort(signal.reason), { once: true });
+      else signal.addEventListener("abort", linkCallerAbort, { once: true });
+      callerAbortLink = linkCallerAbort;
     }
     // Cancel the in-flight attempt itself: the caller gave us the controller
     // owning the signal their fn observes, so the deadline aborts it too.
@@ -187,21 +190,37 @@ async function withRetry(fn, opts = {}) {
 
       let result;
       try {
-        result = deadlineAt === Infinity
+        // The caller's signal bounds the attempt even without a deadline: an
+        // uncooperative fn (one that ignores its chances to observe the
+        // signal) must not hold the caller hostage past their abort.
+        const abortRace =
+          loopSignal && !loopSignal.aborted
+            ? [
+                new Promise((_, reject) => {
+                  loopSignal.addEventListener("abort", () => reject(loopSignal.reason), { once: true });
+                }),
+              ]
+            : [];
+        result = deadlineAt === Infinity && abortRace.length === 0
           ? await fn(attempt)
           : await Promise.race([
               fn(attempt),
+              ...(abortRace),
               // The deadline bounds the CALLER's promise, not just dispatches:
               // if the attempt is still in flight (or the fn ignores signals),
               // the caller settles with DeadlineError at the deadline and the
               // abandoned attempt's eventual outcome is discarded. Cooperative
               // fn implementations (they observe the signal createFetch wires
               // in) are genuinely cancelled; uncooperative ones are abandoned.
-              new Promise((_, reject) => {
-                const onDeadline = () => reject(loopSignal.reason);
-                if (loopSignal.aborted) onDeadline();
-                else loopSignal.addEventListener("abort", onDeadline, { once: true });
-              }),
+              ...(deadlineAt === Infinity
+                ? []
+                : [
+                    new Promise((_, reject) => {
+                      const onDeadline = () => reject(loopSignal.reason);
+                      if (loopSignal.aborted) onDeadline();
+                      else loopSignal.addEventListener("abort", onDeadline, { once: true });
+                    }),
+                  ]),
             ]);
       } catch (err) {
         // A deadline abort during an attempt is terminal — never retried.
@@ -244,16 +263,23 @@ async function withRetry(fn, opts = {}) {
     }
   } finally {
     if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+    // Don't leak a listener on a long-lived caller signal (createFetch reuses
+    // one signal across every request) — one withRetry call, one listener.
+    if (callerAbortLink && signal) signal.removeEventListener("abort", callerAbortLink);
   }
 }
 
-// The loop's terminal error: a caller abort surfaces as the caller's own
-// reason (plain AbortError); a deadline surfaces as DeadlineError.
+// The loop's terminal error: the caller's abort reason surfaces as-is (Error
+// or not — what they passed to abort() is what they get back), a deadline
+// surfaces as DeadlineError, and only a bare abort() falls back to the
+// retry-internal AbortError with the last failure attached.
 function throwReasonOr(reason, fallback) {
-  if (reason !== undefined && reason !== null && reason.name === "DeadlineError") throw reason;
-  if (reason !== undefined && reason !== null && reason.name !== "AbortError") {
-    // A caller-provided custom reason (any Error) wins over retry internals.
-    if (reason instanceof Error && reason.name !== "DeadlineError") throw reason;
+  if (reason !== undefined && reason !== null) {
+    if (reason instanceof Error) {
+      if (reason.name !== "AbortError") throw reason; // DeadlineError and custom Errors surface as-is
+    } else {
+      throw reason;
+    }
   }
   throw fallback;
 }

@@ -188,6 +188,19 @@ async function withProgress(response, onProgress, opts = {}) {
   const chunks = [];
   let loaded = 0;
   let finished = false;
+  let lastReported = null;
+  const report = () => {
+    // Skip duplicate reports (the final 100% may coincide with the last chunk).
+    if (lastReported && lastReported.loaded === loaded && lastReported.total === total) return;
+    lastReported = { loaded, total };
+    if (onProgress) {
+      onProgress({
+        loaded,
+        total,
+        percent: total !== null ? (total === 0 ? 100 : Math.min(100, Math.round((loaded / total) * 100))) : null,
+      });
+    }
+  };
 
   try {
     for (;;) {
@@ -204,14 +217,10 @@ async function withProgress(response, onProgress, opts = {}) {
         throw new BodyTooLargeError(maxBytes);
       }
 
-      if (onProgress) {
-        onProgress({
-          loaded,
-          total,
-          percent: total ? Math.min(100, Math.round((loaded / total) * 100)) : null,
-        });
-      }
+      report();
     }
+    // A zero-byte body never enters the chunk loop — still report its 100%.
+    report();
     finished = true;
   } finally {
     signal?.removeEventListener("abort", onAbort);

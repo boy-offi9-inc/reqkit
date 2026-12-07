@@ -19,6 +19,9 @@ function toBody(body, headers) {
 }
 
 function buildResponse(status, body, extraHeaders) {
+  if (status < 200) {
+    throw new TypeError(`createMockFetch: status ${status} cannot be mocked — the Response constructor rejects 1xx, and real fetch never surfaces them as Response objects either`);
+  }
   const headers = new Headers(extraHeaders || undefined);
   const payload = BODYLESS.has(status) ? null : toBody(body, headers);
   return new Response(payload, { status, headers });
@@ -151,9 +154,15 @@ function createMockFetch() {
     };
     calls.push(call);
 
-    const route = routes.find(
-      (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
-    );
+    // Query-specific routes win over bare-pathname routes regardless of
+    // registration order: "/search?q=special" must beat "/search".
+    const route =
+      routes.find(
+        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback) && typeof r.matcher === "string" && r.matcher.includes("?")
+      ) ||
+      routes.find(
+        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
+      );
     if (!route) {
       throw new Error(`createMockFetch: no mock registered for ${method} ${url}`);
     }

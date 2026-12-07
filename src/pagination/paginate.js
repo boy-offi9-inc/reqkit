@@ -80,20 +80,29 @@ async function* paginatePages(fetchPage, opts = {}) {
   let cursor = start;
   let index = 0;
   // Cycle guard: `next === cursor` catches an immediate repeat, but an A->B->A
-  // loop would page forever. Seen cursors are capped so a very long legitimate
-  // walk can't grow memory without bound.
+  // loop would page forever. Structurally-equal object cursors (e.g. a fresh
+  // `{ offset: 0 }` every page) must count as the same cursor, so JSON-able
+  // objects are keyed by content; anything else by identity. The seen set is
+  // capped so a very long legitimate walk can't grow memory without bound.
   const seen = new Map();
   const MAX_SEEN = 10000;
+  const cursorKey = (c) => {
+    if (c !== null && typeof c === "object") {
+      try { return `json:${JSON.stringify(c)}`; } catch { return c; }
+    }
+    return c;
+  };
 
   for (;;) {
     if (index >= maxPages) return;
     signal?.throwIfAborted?.();
 
-    const priorIndex = seen.get(cursor);
+    const key = cursorKey(cursor);
+    const priorIndex = seen.get(key);
     if (priorIndex !== undefined) {
       throw stuckError(`paginate: cursor ${typeof cursor === "string" ? JSON.stringify(cursor.slice(0, 100)) : String(cursor)} was already used at page ${priorIndex} — the pagination is cycling, stopping instead of looping forever`);
     }
-    seen.set(cursor, index);
+    seen.set(key, index);
     if (seen.size > MAX_SEEN) {
       const oldest = seen.keys().next().value;
       seen.delete(oldest);

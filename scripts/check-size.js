@@ -17,9 +17,9 @@ const root = path.join(__dirname, "..");
 
 // gzip KiB budgets (checked against a FRESH build — CI builds right before this runs).
 const BUDGETS = {
-  "dist/reqkit.mjs": 44, // was 40.9 at v0.14.0
+  "dist/reqkit.mjs": 46, // was 44; round-2 correctness fixes measured 44.8 at v0.18.0
   "dist/retry.mjs": 7,
-  "dist/create-fetch.mjs": 31,
+  "dist/create-fetch.mjs": 33, // was 31; round-2 auth/cache/dedupe fixes measured 31.8 at v0.18.0
   "dist/progress.mjs": 4,
   "dist/stream-sse.mjs": 10,
   "dist/paginate.mjs": 6,
