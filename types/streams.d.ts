@@ -26,6 +26,25 @@ export function withProgress(
   opts?: WithProgressOptions
 ): Promise<Uint8Array>;
 
+export interface UploadProgress {
+  /** Bytes handed to the network so far. */
+  loaded: number;
+  /** Total bytes, when the body size is known up front (null for streams). */
+  total: number | null;
+  /** 0-100, clamped; null when `total` is null. */
+  percent: number | null;
+}
+
+/**
+ * Wraps a request body in a counting stream so upload progress can be
+ * reported as fetch reads it out. Refuses FormData loudly. The caller must
+ * set `duplex: "half"` on the request init.
+ */
+export function wrapUploadBody(
+  body: string | URLSearchParams | ArrayBuffer | Uint8Array | Blob | ReadableStream<Uint8Array>,
+  onProgress: (progress: UploadProgress) => void
+): { body: ReadableStream<Uint8Array>; total: number | null };
+
 export interface DownloadResumableOptions {
   fetch?: typeof fetch;
   headers?: HeadersInit;

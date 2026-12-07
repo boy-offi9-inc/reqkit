@@ -31,7 +31,7 @@ A layer may only require itself and the layers listed here. `test/package/archit
 | `internal` | — |
 | `errors` | internal |
 | `resilience` | internal, errors |
-| `http` | internal, errors, resilience |
+| `http` | internal, errors, resilience, security, streams (upload progress only) |
 | `streams` | internal, errors |
 | `pagination` | internal, errors |
 | `testing` | internal |

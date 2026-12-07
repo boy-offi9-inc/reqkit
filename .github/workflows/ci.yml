@@ -25,6 +25,7 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run smoke
+      - run: npm run size
       - run: npm run typecheck
         if: matrix.node == 22
       - name: Check the published tarball contents

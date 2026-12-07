@@ -16,6 +16,7 @@ export const {
   getWaitMsFromHeaders,
   withProgress,
   BodyTooLargeError,
+  wrapUploadBody,
   withDedupe,
   createLimiter,
   createFetch,

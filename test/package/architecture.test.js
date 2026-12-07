@@ -15,7 +15,9 @@ const ALLOWED = {
   internal: [],
   errors: ["internal"],
   resilience: ["internal", "errors"],
-  http: ["internal", "errors", "resilience", "security"],
+  // streams: only for upload progress — createFetch wraps the request body in a
+  // counting stream (the download side stays a standalone helper, no dependency the other way).
+  http: ["internal", "errors", "resilience", "security", "streams"],
   streams: ["internal", "errors"],
   pagination: ["internal", "errors"],
   testing: ["internal"],

@@ -1,6 +1,7 @@
 const { withRetry, RetryAbortedError, DeadlineError } = require("../resilience/retry");
 const { withTimeout } = require("../resilience/timeout");
 const { withDedupe } = require("../resilience/dedupe");
+const { wrapUploadBody } = require("../streams/progress");
 const { withHedge } = require("../resilience/hedge");
 const { createLatencyTracker } = require("./latency");
 const { buildQuery } = require("./buildQuery");
@@ -170,6 +171,12 @@ function mergeDefaults(base, extra) {
  *   runs before each REtried attempt (not the first). May mutate `ctx`-shaped
  *   state via `init` (e.g. refresh a header). A throw here aborts the retry
  *   loop and surfaces to the caller.
+ * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} [defaults.onUploadProgress]
+ *   reports request-body bytes as fetch reads them out. `total`/`percent` are
+ *   null when the body size isn't known up front (ReadableStream). FormData
+ *   bodies throw a TypeError — their byte length can't be counted without
+ *   serializing them. The body travels as a stream (`duplex: "half"`); the
+ *   content-length header is preserved when the total is known.
  */
 function createFetch(defaults = {}) {
   const {
@@ -190,6 +197,7 @@ function createFetch(defaults = {}) {
     onRequest,
     onResponse,
     beforeRetry,
+    onUploadProgress,
     onEvent,
   } = defaults;
 
@@ -488,7 +496,17 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
           const startedOne = Date.now();
           const res = await withTimeout(
             (attemptSignal) => {
-              const attemptInit = { ...ctx.init, method: finalMethod, headers: netHeaders, signal: attemptSignal };
+              let attemptInit = { ...ctx.init, method: finalMethod, headers: netHeaders, signal: attemptSignal };
+              if (onUploadProgress && ctx.init.body != null) {
+                // A fresh counting stream per attempt: string/buffer/Blob bodies
+                // stay replayable, so retries keep working with upload progress.
+                const { body: wrapped, total } = wrapUploadBody(ctx.init.body, onUploadProgress);
+                attemptInit = { ...attemptInit, body: wrapped, duplex: "half" };
+                // The total is known up front — keep the header the stream would otherwise cost us.
+                if (total !== null && !netHeaders.has("content-length")) {
+                  try { netHeaders.set("content-length", String(total)); } catch { /* immutable — skip */ }
+                }
+              }
               const useDedupe = dedupe && !sig && !ctx.init.body && (finalMethod === "GET" || finalMethod === "HEAD");
               if (!useDedupe) return doFetch(ctx.url, attemptInit);
               // No per-attempt signal on a shared request: aborting one caller

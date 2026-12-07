@@ -52,6 +52,8 @@ const pages = await limit.map(urls, (url) =>
 
 ## Install
 
+Bundle sizes, per-subpath payloads and the CI size budget are measured, not claimed — see [docs/receipts.md](docs/receipts.md).
+
 ### Import only what you need
 
 Every helper is also a standalone subpath — importing one pays only for that helper and its own internals:
@@ -583,6 +585,7 @@ Verb shorthands are on the instance too: `api.get(url)`, `api.post(url, init)`, 
 | `fetch` | `globalThis.fetch` | swap in undici, node-fetch, a test double... |
 | `onRequest(ctx)` | — | once per call; may mutate `ctx.url` / `ctx.init` (e.g. add a header) |
 | `onResponse(ctx)` | — | once per call, with the final response, before `HTTPError` is thrown. May return a `Response` to replace it (short-circuits `throwHttpErrors`) |
+| `onUploadProgress(progress)` | — | request-body progress: `{ loaded, total, percent }`. Body travels as a counting stream; `content-length` kept when the total is known. FormData bodies throw — their size can't be counted |
 | `beforeRetry(ctx)` | — | before each replayed attempt, after the backoff wait: `{ url, init, method, attempt, error?, response?, reason, delayMs }`. May mutate `init`; a throw aborts the retry loop |
 | `onEvent(event)` | — | one callback for everything that happens — see [Events and logging](#events-and-logging) |
 
