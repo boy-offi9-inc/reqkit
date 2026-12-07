@@ -60,7 +60,11 @@ function createCircuitBreaker(opts = {}) {
   }
 
   function open() {
-    openedAt = Date.now();
+    // Resetting openedAt while ALREADY open restarts the cooldown for every
+    // stale in-flight failure that arrives — a trickle of pre-open failures
+    // would keep the circuit open forever. Only a fresh open (from closed or
+    // half-open) starts a new cooldown.
+    if (state !== "open") openedAt = Date.now();
     setState("open");
   }
 
@@ -72,7 +76,12 @@ function createCircuitBreaker(opts = {}) {
     return state;
   }
 
-  function recordFailure() {
+  function recordFailure(admittedGeneration) {
+    // Stale failure: admitted before the most recent open, resolved after.
+    // It belongs to a superseded generation — it must not re-open (or extend)
+    // a circuit that has already moved on, exactly like the stale-success
+    // guard in recordSuccess.
+    if (admittedGeneration !== undefined && admittedGeneration !== generation) return;
     if (state === "half-open") {
       open();
       return;
@@ -108,12 +117,12 @@ function createCircuitBreaker(opts = {}) {
     try {
       result = await fn();
     } catch (err) {
-      if (isFailure(err, true)) recordFailure();
+      if (isFailure(err, true)) recordFailure(admittedGeneration);
       else if (probing) probes--; // e.g. an abort — free the probe slot
       throw err;
     }
 
-    if (isFailure(result, false)) recordFailure();
+    if (isFailure(result, false)) recordFailure(admittedGeneration);
     else recordSuccess(admittedGeneration);
     return result;
   }

@@ -139,15 +139,40 @@ function createSsrfGuard(opts = {}) {
   }
 
   // A guarded fetch: validates the initial URL, then follows redirects itself
-  // so every hop is re-checked (fetch with redirect:follow would hop opaquely).
+  // so every hop is re-checked — INCLUDING hop 0: the fetch default is
+  // redirect: "follow", which would hop opaquely past this guard.
   function guardedFetch(fetchImpl) {
     return async function guarded(input, init) {
       const firstUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       await assertResolvableAllowed(firstUrl);
       let currentUrl = firstUrl;
       let currentInit = init;
+      // A Request input carries method/headers/body fetch would reuse on a
+      // redirect. undici exposes Request.body only as a stream, so buffer it
+      // once via a clone and replay the bytes on every subsequent hop (307/308
+      // semantics; 301/302/303 already switch to GET and drop it below). A
+      // body that can't be cloned (already consumed) is dropped, not guessed.
+      if (input && typeof input === "object" && typeof input.url === "string" && typeof input.method === "string" && typeof input.clone === "function") {
+        let capturedBody;
+        if (input.body !== null) {
+          try {
+            capturedBody = await input.clone().arrayBuffer();
+          } catch {
+            capturedBody = undefined;
+          }
+        }
+        currentInit = {
+          ...(init || {}),
+          method: input.method,
+          headers: input.headers,
+          ...(capturedBody !== undefined ? { body: capturedBody } : {}),
+        };
+      }
       for (let hop = 0; hop <= maxRedirects; hop++) {
-        const hopInit = hop === 0 ? currentInit : { ...currentInit, redirect: "manual" };
+        // Every hop, including the first, is forced to redirect: "manual" —
+        // leaving the caller's init untouched on hop 0 let fetch follow the
+        // redirect itself, bypassing this guard entirely.
+        const hopInit = { ...currentInit, redirect: "manual" };
         const response = await fetchImpl(hop === 0 ? input : currentUrl, hopInit);
         const status = response.status;
         if (status !== 301 && status !== 302 && status !== 303 && status !== 307 && status !== 308) {

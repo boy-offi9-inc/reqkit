@@ -47,7 +47,11 @@ class StopRetry extends Error {
  *   `DeadlineError` (or the caller signal's reason). Unlike `maxRetryTime`,
  *   which only checks before scheduling a wait, this is enforced *while*
  *   waiting and while an attempt is in flight, so no dispatch can start —
- *   and no attempt can outlive — the deadline.
+ *   and no attempt can outlive — the deadline. `fnSignal` must be the
+ *   AbortController whose signal your `fn` observes; it is aborted (with the
+ *   DeadlineError) when the deadline or the caller's `signal` fires, so the
+ *   in-flight attempt is actually cancelled, not abandoned. Passing a bare
+ *   AbortSignal is rejected — a signal cannot be aborted from the outside.
  * @param {(err: any, attempt: number) => boolean} [opts.shouldRetry] - for thrown errors
  * @param {number[]} [opts.retryStatusCodes=[]] - retry when the result's `.status` is in this list
  * @param {(result: any, attempt: number) => boolean} [opts.shouldRetryResult] - retry on any result predicate
@@ -61,7 +65,8 @@ class StopRetry extends Error {
  *   including any pending backoff wait, throwing RetryAbortedError (with the
  *   last failure as `cause`). Separate from a per-call signal you pass into
  *   `fn` yourself — this one governs whether *another attempt starts at all*.
- * @param {AbortSignal} [opts.fnSignal] - the signal `fn` itself observes
+ * @param {{ abort: (reason?: any) => void, signal: AbortSignal }} [opts.fnSignal] - the
+ *   AbortController whose signal `fn` observes; aborted on the deadline
  *   (the per-attempt signal). When `totalDeadlineMs` expires, this signal is
  *   aborted so the in-flight attempt is actually cancelled, not abandoned.
  */
@@ -113,6 +118,22 @@ async function withRetry(fn, opts = {}) {
     if (signal) {
       if (signal.aborted) deadlineController.abort(signal.reason);
       else signal.addEventListener("abort", () => deadlineController.abort(signal.reason), { once: true });
+    }
+    // Cancel the in-flight attempt itself: the caller gave us the controller
+    // owning the signal their fn observes, so the deadline aborts it too.
+    if (fnSignal !== undefined) {
+      if (typeof fnSignal.abort !== "function") {
+        throw new TypeError(
+          "reqkit: fnSignal must be an AbortController whose signal your fn observes — withRetry aborts it on the deadline. A bare AbortSignal cannot be aborted from the outside."
+        );
+      }
+      deadlineController.signal.addEventListener(
+        "abort",
+        () => {
+          if (!fnSignal.signal.aborted) fnSignal.abort(deadlineController.signal.reason);
+        },
+        { once: true }
+      );
     }
     loopSignal = deadlineController.signal;
   }
