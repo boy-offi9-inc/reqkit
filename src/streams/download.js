@@ -32,6 +32,13 @@ function isRetryable(err) {
  * `retries` counts consecutive attempts *without progress* — a flaky link
  * that keeps making headway keeps going. Honors Retry-After on 429/503.
  *
+ * Pass `onChunk(chunk, { offset, loaded, total })` to stream the body through
+ * instead of buffering it: chunks are handed over in order as they arrive and
+ * the promise resolves with the total byte count instead of the bytes. This
+ * is how you download multi-GB files without holding them in RAM. If a
+ * download restarts (416, If-Range mismatch), `offset` goes back to 0 —
+ * write chunks at their offset and restarts stay correct.
+ *
  * ```js
  * const bytes = await downloadResumable(url, {
  *   onProgress: ({ percent }) => console.log(percent),
@@ -47,10 +54,11 @@ function isRetryable(err) {
  * @param {number} [opts.baseDelayMs=500]
  * @param {number} [opts.maxDelayMs=10000]
  * @param {(p: {loaded: number, total: number | null, percent: number | null}) => void} [opts.onProgress]
+ * @param {(chunk: Uint8Array, info: {offset: number, loaded: number, total: number | null}) => void} [opts.onChunk]
  * @param {number} [opts.maxBytes] - throws BodyTooLargeError past this
  * @param {AbortSignal} [opts.signal]
  * @param {(err: any, attempt: number, delayMs: number, info: {resumeFrom: number}) => void} [opts.onRetry]
- * @returns {Promise<Uint8Array>}
+ * @returns {Promise<Uint8Array | number>} the bytes, or the byte count when `onChunk` is set
  */
 async function downloadResumable(url, opts = {}) {
   const {
@@ -60,12 +68,14 @@ async function downloadResumable(url, opts = {}) {
     baseDelayMs = 500,
     maxDelayMs = 10000,
     onProgress,
+    onChunk,
     maxBytes,
     signal,
     onRetry,
   } = opts;
 
   const chunks = [];
+  const buffering = !onChunk; // with onChunk the body streams through, nothing is held in memory
   let loaded = 0;
   let total = null;
   let validator = null;
@@ -163,7 +173,8 @@ async function downloadResumable(url, opts = {}) {
       if (!res.body || typeof res.body.getReader !== "function") {
         const buf = new Uint8Array(await res.arrayBuffer());
         if (maxBytes !== undefined && buf.byteLength > maxBytes) throw new BodyTooLargeError(maxBytes);
-        chunks.push(buf);
+        if (buffering) chunks.push(buf);
+        if (onChunk) onChunk(buf, { offset: loaded, loaded: loaded + buf.byteLength, total });
         loaded += buf.byteLength;
         total = total ?? loaded;
         report();
@@ -177,7 +188,8 @@ async function downloadResumable(url, opts = {}) {
             const { done, value } = await reader.read();
             signal?.throwIfAborted?.();
             if (done) break;
-            chunks.push(value);
+            if (buffering) chunks.push(value);
+            if (onChunk) onChunk(value, { offset: loaded, loaded: loaded + value.byteLength, total });
             loaded += value.byteLength;
             if (maxBytes !== undefined && loaded > maxBytes) throw new BodyTooLargeError(maxBytes);
             report();
@@ -194,6 +206,7 @@ async function downloadResumable(url, opts = {}) {
         throw Object.assign(new Error(`Incomplete download: got ${loaded} of ${total} bytes`), { code: "ECONNRESET" });
       }
 
+      if (!buffering) return loaded; // streamed through — the caller owns the bytes
       const out = new Uint8Array(loaded);
       let offset = 0;
       for (const chunk of chunks) {

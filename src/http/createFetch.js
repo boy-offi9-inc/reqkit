@@ -506,12 +506,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
           }
           const startedOne = Date.now();
           const res = await withTimeout(
-            (attemptSignal) => {
+            async (attemptSignal) => {
               let attemptInit = { ...ctx.init, method: finalMethod, headers: netHeaders, signal: attemptSignal };
               if (onUploadProgress && ctx.init.body != null) {
                 // A fresh counting stream per attempt: string/buffer/Blob bodies
                 // stay replayable, so retries keep working with upload progress.
-                const { body: wrapped, total, contentType } = wrapUploadBody(ctx.init.body, onUploadProgress);
+                const { body: wrapped, total, contentType } = await wrapUploadBody(ctx.init.body, onUploadProgress);
                 attemptInit = { ...attemptInit, body: wrapped, duplex: "half" };
                 // A stream body disables fetch's auto content-type — restore what
                 // fetch would have set (URLSearchParams, string, Blob.type).

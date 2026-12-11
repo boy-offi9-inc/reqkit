@@ -37,13 +37,15 @@ export interface UploadProgress {
 
 /**
  * Wraps a request body in a counting stream so upload progress can be
- * reported as fetch reads it out. Refuses FormData loudly. The caller must
- * set `duplex: "half"` on the request init.
+ * reported as fetch reads it out. FormData bodies are serialized to
+ * multipart/form-data in memory (exact total; the returned contentType is
+ * the multipart one). The caller must set `duplex: "half"` on the request
+ * init.
  */
 export function wrapUploadBody(
-  body: string | URLSearchParams | ArrayBuffer | Uint8Array | Blob | ReadableStream<Uint8Array>,
+  body: string | URLSearchParams | ArrayBuffer | Uint8Array | Blob | ReadableStream<Uint8Array> | FormData,
   onProgress: (progress: UploadProgress) => void
-): { body: ReadableStream<Uint8Array>; total: number | null };
+): Promise<{ body: ReadableStream<Uint8Array>; total: number | null; contentType: string | null }>;
 
 export interface DownloadResumableOptions {
   fetch?: typeof fetch;
@@ -53,6 +55,13 @@ export interface DownloadResumableOptions {
   baseDelayMs?: number;
   maxDelayMs?: number;
   onProgress?: (progress: DownloadProgress) => void;
+  /**
+   * Streams the body through instead of buffering it: called per chunk in
+   * order with its byte offset (which restarts at 0 if the download itself
+   * restarts). When set, the promise resolves with the byte count instead of
+   * the bytes — that's how multi-GB downloads stay out of RAM.
+   */
+  onChunk?: (chunk: Uint8Array, info: { offset: number; loaded: number; total: number | null }) => void;
   /** Throws BodyTooLargeError past this many bytes. */
   maxBytes?: number;
   signal?: AbortSignal;
@@ -60,6 +69,10 @@ export interface DownloadResumableOptions {
 }
 
 export function downloadResumable(url: string, opts?: DownloadResumableOptions): Promise<Uint8Array>;
+export function downloadResumable(
+  url: string,
+  opts: DownloadResumableOptions & { onChunk: (chunk: Uint8Array, info: { offset: number; loaded: number; total: number | null }) => void }
+): Promise<number>;
 
 export type StreamSource = Response | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array | string>;
 

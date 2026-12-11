@@ -6,7 +6,7 @@ const { withDedupe } = require("../../src/resilience/dedupe");
 
 test("wrapUploadBody: progress tracks actual reads, not pre-buffering", async () => {
   const events = [];
-  const { body } = wrapUploadBody("hello world", (p) => events.push({ ...p }));
+  const { body } = await wrapUploadBody("hello world", (p) => events.push({ ...p }));
   const reader = body.getReader();
   await reader.read(); // consumer has read ONE chunk — not everything
   assert.ok(events.length <= 1, `no 100%-before-read: ${JSON.stringify(events)}`);
@@ -15,7 +15,7 @@ test("wrapUploadBody: progress tracks actual reads, not pre-buffering", async ()
 
 test("wrapUploadBody: zero-byte body reports percent 100 exactly once", async () => {
   const events = [];
-  const { body, total } = wrapUploadBody("", (p) => events.push({ ...p }));
+  const { body, total } = await wrapUploadBody("", (p) => events.push({ ...p }));
   const reader = body.getReader();
   for (;;) {
     const { done } = await reader.read();
@@ -27,7 +27,7 @@ test("wrapUploadBody: zero-byte body reports percent 100 exactly once", async ()
 
 test("wrapUploadBody: no duplicate final event on a normal body", async () => {
   const events = [];
-  const { body } = wrapUploadBody("abc", (p) => events.push({ ...p }));
+  const { body } = await wrapUploadBody("abc", (p) => events.push({ ...p }));
   const reader = body.getReader();
   for (;;) {
     const { done } = await reader.read();
@@ -38,12 +38,12 @@ test("wrapUploadBody: no duplicate final event on a normal body", async () => {
   ]);
 });
 
-test("wrapUploadBody: derives the content-type fetch would have set", () => {
-  const a = wrapUploadBody(new URLSearchParams({ a: "1" }), () => {});
+test("wrapUploadBody: derives the content-type fetch would have set", async () => {
+  const a = await wrapUploadBody(new URLSearchParams({ a: "1" }), () => {});
   assert.equal(a.contentType, "application/x-www-form-urlencoded;charset=UTF-8");
-  const b = wrapUploadBody("hello", () => {});
+  const b = await wrapUploadBody("hello", () => {});
   assert.equal(b.contentType, "text/plain;charset=UTF-8");
-  const c = wrapUploadBody(new Blob(["x"], { type: "image/png" }), () => {});
+  const c = await wrapUploadBody(new Blob(["x"], { type: "image/png" }), () => {});
   assert.equal(c.contentType, "image/png");
 });
 

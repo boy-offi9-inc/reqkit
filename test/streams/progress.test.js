@@ -181,7 +181,7 @@ test("withProgress rejects immediately for an already-aborted signal", async () 
 test("wrapUploadBody reports counting progress for string and stream bodies", async () => {
   const { wrapUploadBody } = require("../../src");
   const events = [];
-  const { body, total } = wrapUploadBody("hello upload", (p) => events.push({ ...p }));
+  const { body, total } = await wrapUploadBody("hello upload", (p) => events.push({ ...p }));
   assert.equal(total, 12);
   const reader = body.getReader();
   const chunks = [];
@@ -200,7 +200,7 @@ test("wrapUploadBody reports counting progress for string and stream bodies", as
     start(c) { c.enqueue(new TextEncoder().encode("abc")); c.enqueue(new TextEncoder().encode("def")); c.close(); },
   });
   const events2 = [];
-  const { body: b2, total: t2 } = wrapUploadBody(src, (p) => events2.push({ ...p }));
+  const { body: b2, total: t2 } = await wrapUploadBody(src, (p) => events2.push({ ...p }));
   assert.equal(t2, null);
   const r2 = b2.getReader();
   let buf = Buffer.alloc(0);
@@ -239,14 +239,23 @@ test("createFetch onUploadProgress reports a real upload to a server", async () 
   }
 });
 
-test("createFetch onUploadProgress refuses FormData bodies loudly", async () => {
-  const srv = await startServer((req, res) => res.end("ok"));
+test("createFetch onUploadProgress handles FormData bodies (serialized multipart)", async () => {
+  const srv = await startServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      res.end(JSON.stringify({ len: body.length, ct: req.headers["content-type"] }));
+    });
+  });
   try {
     const api = createFetch({ baseUrl: srv.url, onUploadProgress: () => {} });
-    await assert.rejects(
-      api("/f", { method: "POST", body: new FormData() }),
-      /onUploadProgress cannot count FormData/
-    );
+    const form = new FormData();
+    form.set("x", "y");
+    const res = await api("/f", { method: "POST", body: form });
+    const data = await res.json();
+    assert.match(data.ct, /^multipart\/form-data; boundary=/);
+    assert.ok(data.len > 0);
   } finally {
     await srv.close();
   }

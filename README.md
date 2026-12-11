@@ -515,6 +515,16 @@ const bytes = await downloadResumable(url, {
 
 It honors `Retry-After` on 429/503, never retries a 4xx (other than 408/425/429) or a size-limit error, and asks for `Accept-Encoding: identity` so byte offsets line up. Pass `fetch: myCreateFetchInstance` to route it through your own client.
 
+**Streaming instead of buffering.** By default the whole body lands in memory as a `Uint8Array`. Pass `onChunk` and the body streams through instead — the promise resolves with the byte count, and multi-GB downloads never sit in RAM:
+
+```js
+const total = await downloadResumable(url, {
+  onChunk: (chunk, { offset }) => file.writev?.(chunk) ?? handleChunk(chunk, offset),
+});
+```
+
+Chunks arrive in order with their byte `offset`. If the download restarts (416, or the file changed under `If-Range`), `offset` goes back to 0 — write at the offset and restarts stitch correctly.
+
 ### `createMockFetch()`
 
 A scriptable, fetch-compatible test double — for testing code with retries, timeouts, and rate limits without a network.
@@ -585,7 +595,7 @@ Verb shorthands are on the instance too: `api.get(url)`, `api.post(url, init)`, 
 | `fetch` | `globalThis.fetch` | swap in undici, node-fetch, a test double... |
 | `onRequest(ctx)` | — | once per call; may mutate `ctx.url` / `ctx.init` (e.g. add a header) |
 | `onResponse(ctx)` | — | once per call, with the final response, before `HTTPError` is thrown. May return a `Response` to replace it (short-circuits `throwHttpErrors`) |
-| `onUploadProgress(progress)` | — | request-body progress: `{ loaded, total, percent }`. Body travels as a counting stream; `content-length` kept when the total is known. FormData bodies throw — their size can't be counted |
+| `onUploadProgress(progress)` | — | request-body progress: `{ loaded, total, percent }`. Body travels as a counting stream; `content-length` kept when the total is known. FormData bodies are serialized to multipart in memory with an exact total |
 | `beforeRetry(ctx)` | — | before each replayed attempt, after the backoff wait: `{ url, init, method, attempt, error?, response?, reason, delayMs }`. May mutate `init`; a throw aborts the retry loop |
 | `onEvent(event)` | — | one callback for everything that happens — see [Events and logging](#events-and-logging) |
 

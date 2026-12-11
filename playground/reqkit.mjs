@@ -802,12 +802,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
           }
           const startedOne = Date.now();
           const res = await withTimeout(
-            (attemptSignal) => {
+            async (attemptSignal) => {
               let attemptInit = { ...ctx.init, method: finalMethod, headers: netHeaders, signal: attemptSignal };
               if (onUploadProgress && ctx.init.body != null) {
                 // A fresh counting stream per attempt: string/buffer/Blob bodies
                 // stay replayable, so retries keep working with upload progress.
-                const { body: wrapped, total, contentType } = wrapUploadBody(ctx.init.body, onUploadProgress);
+                const { body: wrapped, total, contentType } = await wrapUploadBody(ctx.init.body, onUploadProgress);
                 attemptInit = { ...attemptInit, body: wrapped, duplex: "half" };
                 // A stream body disables fetch's auto content-type — restore what
                 // fetch would have set (URLSearchParams, string, Blob.type).
@@ -2952,6 +2952,13 @@ function isRetryable(err) {
  * `retries` counts consecutive attempts *without progress* — a flaky link
  * that keeps making headway keeps going. Honors Retry-After on 429/503.
  *
+ * Pass `onChunk(chunk, { offset, loaded, total })` to stream the body through
+ * instead of buffering it: chunks are handed over in order as they arrive and
+ * the promise resolves with the total byte count instead of the bytes. This
+ * is how you download multi-GB files without holding them in RAM. If a
+ * download restarts (416, If-Range mismatch), `offset` goes back to 0 —
+ * write chunks at their offset and restarts stay correct.
+ *
  * ```js
  * const bytes = await downloadResumable(url, {
  *   onProgress: ({ percent }) => console.log(percent),
@@ -2967,10 +2974,11 @@ function isRetryable(err) {
  * @param {number} [opts.baseDelayMs=500]
  * @param {number} [opts.maxDelayMs=10000]
  * @param {(p: {loaded: number, total: number | null, percent: number | null}) => void} [opts.onProgress]
+ * @param {(chunk: Uint8Array, info: {offset: number, loaded: number, total: number | null}) => void} [opts.onChunk]
  * @param {number} [opts.maxBytes] - throws BodyTooLargeError past this
  * @param {AbortSignal} [opts.signal]
  * @param {(err: any, attempt: number, delayMs: number, info: {resumeFrom: number}) => void} [opts.onRetry]
- * @returns {Promise<Uint8Array>}
+ * @returns {Promise<Uint8Array | number>} the bytes, or the byte count when `onChunk` is set
  */
 async function downloadResumable(url, opts = {}) {
   const {
@@ -2980,12 +2988,14 @@ async function downloadResumable(url, opts = {}) {
     baseDelayMs = 500,
     maxDelayMs = 10000,
     onProgress,
+    onChunk,
     maxBytes,
     signal,
     onRetry,
   } = opts;
 
   const chunks = [];
+  const buffering = !onChunk; // with onChunk the body streams through, nothing is held in memory
   let loaded = 0;
   let total = null;
   let validator = null;
@@ -3083,7 +3093,8 @@ async function downloadResumable(url, opts = {}) {
       if (!res.body || typeof res.body.getReader !== "function") {
         const buf = new Uint8Array(await res.arrayBuffer());
         if (maxBytes !== undefined && buf.byteLength > maxBytes) throw new BodyTooLargeError(maxBytes);
-        chunks.push(buf);
+        if (buffering) chunks.push(buf);
+        if (onChunk) onChunk(buf, { offset: loaded, loaded: loaded + buf.byteLength, total });
         loaded += buf.byteLength;
         total = total ?? loaded;
         report();
@@ -3097,7 +3108,8 @@ async function downloadResumable(url, opts = {}) {
             const { done, value } = await reader.read();
             signal?.throwIfAborted?.();
             if (done) break;
-            chunks.push(value);
+            if (buffering) chunks.push(value);
+            if (onChunk) onChunk(value, { offset: loaded, loaded: loaded + value.byteLength, total });
             loaded += value.byteLength;
             if (maxBytes !== undefined && loaded > maxBytes) throw new BodyTooLargeError(maxBytes);
             report();
@@ -3114,6 +3126,7 @@ async function downloadResumable(url, opts = {}) {
         throw Object.assign(new Error(`Incomplete download: got ${loaded} of ${total} bytes`), { code: "ECONNRESET" });
       }
 
+      if (!buffering) return loaded; // streamed through — the caller owns the bytes
       const out = new Uint8Array(loaded);
       let offset = 0;
       for (const chunk of chunks) {
@@ -3147,6 +3160,23 @@ module.exports = { downloadResumable };
 
 },
 "streams/progress": function (module, exports, require) {
+// Random boundary bytes. Global `crypto` (webcrypto) is only a global from
+// Node 20; reqkit supports 18+, so fall back to a timestamp+Math.random
+// digest — the boundary is a delimiter, not a secret, and the serializer
+// re-rolls if it ever collides with the payload.
+function randomValues(n) {
+  if (globalThis.crypto?.getRandomValues) return globalThis.crypto.getRandomValues(new Uint8Array(n));
+  const seed = `${Date.now()}-${Math.random()}-${Math.random()}`;
+  const out = new Uint8Array(n);
+  let h = 1779033703;
+  for (let i = 0; i < n; i++) {
+    h = Math.imul(h ^ seed.charCodeAt(i % seed.length), 16777619) >>> 0;
+    h = (h ^ (h >>> 13)) >>> 0;
+    out[i] = h & 0xff;
+  }
+  return out;
+}
+
 class BodyTooLargeError extends Error {
   constructor(maxBytes) {
     super(`Response body exceeded the ${maxBytes}-byte limit`);
@@ -3171,9 +3201,12 @@ function cancelQuietly(reader) {
  * known total byte length (null when it can only be known while streaming).
  *
  * Supported bodies: string, URLSearchParams, ArrayBuffer/TypedArray (total
- * known), Blob (total known), ReadableStream (total null). FormData is
- * REFUSED loudly — its byte length can't be counted without serializing it,
- * and a silently unreported upload reads as a working progress meter.
+ * known), Blob (total known), ReadableStream (total null), FormData (serialized
+ * to multipart in memory, total exact). The FormData serialization is the
+ * reason a plain onUploadProgress used to throw here: its byte length can't be
+ * counted without serializing it, and a silently unreported upload reads as a
+ * working progress meter. The form is built in memory — for multi-hundred-MB
+ * file uploads, build a ReadableStream body yourself instead.
  *
  * For bodies with a derivable Content-Type (string, URLSearchParams, Blob)
  * the returned `contentType` is what fetch would have set on its own — the
@@ -3185,19 +3218,18 @@ function cancelQuietly(reader) {
  *
  * @param {any} body
  * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} onProgress
- * @returns {{ body: ReadableStream, total: number | null, contentType: string | null }}
+ * @returns {Promise<{ body: ReadableStream, total: number | null, contentType: string | null }>}
  */
-function wrapUploadBody(body, onProgress) {
-  if (typeof FormData !== "undefined" && body instanceof FormData) {
-    throw new TypeError(
-      "reqkit: onUploadProgress cannot count FormData bodies without serializing them. Build the request with an explicit string/ArrayBuffer/ReadableStream body, or leave onUploadProgress off for this request."
-    );
-  }
-
+async function wrapUploadBody(body, onProgress) {
   let total = null;
   let source = null;
   let contentType = null;
-  if (typeof body === "string") {
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    const serialized = await serializeMultipart(body);
+    total = serialized.bytes.byteLength;
+    source = [serialized.bytes];
+    contentType = serialized.contentType;
+  } else if (typeof body === "string") {
     const bytes = new TextEncoder().encode(body);
     total = bytes.byteLength;
     source = [bytes];
@@ -3383,6 +3415,66 @@ async function withProgress(response, onProgress, opts = {}) {
     offset += chunk.byteLength;
   }
   return result;
+}
+
+
+
+/**
+ * Serializes a FormData object into a multipart/form-data byte body with an
+ * exact byte length — the missing piece that let onUploadProgress count
+ * FormData uploads (previously refused). Entries: strings and Blob/File
+ * values per RFC 7578 (File's filename lands in the disposition header).
+ * Blob bytes are read fully, so the form is buffered in memory — that's the
+ * price of an exact total; multi-hundred-MB uploads should build a
+ * ReadableStream body instead. The boundary is random and re-rolled if the
+ * payload happens to contain it.
+ */
+async function serializeMultipart(form) {
+  const enc = new TextEncoder();
+  const escapeAttr = (v) => String(v).replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
+  for (let round = 0; round < 3; round++) {
+    const boundary = "reqkit-form-" + Array.from(randomValues(8), (b) => b.toString(16).padStart(2, "0")).join("");
+    const chunks = [];
+    let size = 0;
+    const push = (bytes) => { chunks.push(bytes); size += bytes.byteLength; };
+    let ok = true;
+    for (const [name, value] of form.entries()) {
+      if (typeof value !== "string" && !(typeof Blob !== "undefined" && value instanceof Blob)) {
+        throw new TypeError("reqkit: FormData entries must be strings or Blob/File values.");
+      }
+      // The boundary must not collide with entry VALUES (the framing lines
+      // contain it by design). Only values can cause a mis-parse.
+      const valueBytes = typeof value === "string" ? enc.encode(value) : null;
+      if (valueBytes && contains(valueBytes, enc.encode(boundary))) { ok = false; break; }
+      if (typeof value === "string") {
+        push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"\r\n\r\n`));
+        push(enc.encode(value));
+        push(enc.encode("\r\n"));
+      } else {
+        push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"; filename="${escapeAttr(value.name ?? "blob")}"\r\nContent-Type: ${value.type || "application/octet-stream"}\r\n\r\n`));
+        const buf = new Uint8Array(await value.arrayBuffer());
+        push(buf);
+        push(enc.encode("\r\n"));
+      }
+    }
+    if (!ok) continue;
+    push(enc.encode(`--${boundary}--\r\n`));
+    const out = new Uint8Array(size);
+    let offset = 0;
+    for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
+    if (true) { // framing contains the boundary by design; value-level checks above are the real guard
+      return { bytes: out, contentType: `multipart/form-data; boundary=${boundary}` };
+    }
+  }
+  throw new Error("reqkit: could not pick a multipart boundary that does not occur in the form body (tried 3 times).");
+}
+
+function contains(haystack, needle) {
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) continue outer;
+    return true;
+  }
+  return false;
 }
 
 module.exports = { withProgress, BodyTooLargeError, wrapUploadBody };

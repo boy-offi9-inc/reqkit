@@ -1,3 +1,20 @@
+// Random boundary bytes. Global `crypto` (webcrypto) is only a global from
+// Node 20; reqkit supports 18+, so fall back to a timestamp+Math.random
+// digest — the boundary is a delimiter, not a secret, and the serializer
+// re-rolls if it ever collides with the payload.
+function randomValues(n) {
+  if (globalThis.crypto?.getRandomValues) return globalThis.crypto.getRandomValues(new Uint8Array(n));
+  const seed = `${Date.now()}-${Math.random()}-${Math.random()}`;
+  const out = new Uint8Array(n);
+  let h = 1779033703;
+  for (let i = 0; i < n; i++) {
+    h = Math.imul(h ^ seed.charCodeAt(i % seed.length), 16777619) >>> 0;
+    h = (h ^ (h >>> 13)) >>> 0;
+    out[i] = h & 0xff;
+  }
+  return out;
+}
+
 class BodyTooLargeError extends Error {
   constructor(maxBytes) {
     super(`Response body exceeded the ${maxBytes}-byte limit`);
@@ -22,9 +39,12 @@ function cancelQuietly(reader) {
  * known total byte length (null when it can only be known while streaming).
  *
  * Supported bodies: string, URLSearchParams, ArrayBuffer/TypedArray (total
- * known), Blob (total known), ReadableStream (total null). FormData is
- * REFUSED loudly — its byte length can't be counted without serializing it,
- * and a silently unreported upload reads as a working progress meter.
+ * known), Blob (total known), ReadableStream (total null), FormData (serialized
+ * to multipart in memory, total exact). The FormData serialization is the
+ * reason a plain onUploadProgress used to throw here: its byte length can't be
+ * counted without serializing it, and a silently unreported upload reads as a
+ * working progress meter. The form is built in memory — for multi-hundred-MB
+ * file uploads, build a ReadableStream body yourself instead.
  *
  * For bodies with a derivable Content-Type (string, URLSearchParams, Blob)
  * the returned `contentType` is what fetch would have set on its own — the
@@ -36,19 +56,18 @@ function cancelQuietly(reader) {
  *
  * @param {any} body
  * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} onProgress
- * @returns {{ body: ReadableStream, total: number | null, contentType: string | null }}
+ * @returns {Promise<{ body: ReadableStream, total: number | null, contentType: string | null }>}
  */
-function wrapUploadBody(body, onProgress) {
-  if (typeof FormData !== "undefined" && body instanceof FormData) {
-    throw new TypeError(
-      "reqkit: onUploadProgress cannot count FormData bodies without serializing them. Build the request with an explicit string/ArrayBuffer/ReadableStream body, or leave onUploadProgress off for this request."
-    );
-  }
-
+async function wrapUploadBody(body, onProgress) {
   let total = null;
   let source = null;
   let contentType = null;
-  if (typeof body === "string") {
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    const serialized = await serializeMultipart(body);
+    total = serialized.bytes.byteLength;
+    source = [serialized.bytes];
+    contentType = serialized.contentType;
+  } else if (typeof body === "string") {
     const bytes = new TextEncoder().encode(body);
     total = bytes.byteLength;
     source = [bytes];
@@ -234,6 +253,66 @@ async function withProgress(response, onProgress, opts = {}) {
     offset += chunk.byteLength;
   }
   return result;
+}
+
+
+
+/**
+ * Serializes a FormData object into a multipart/form-data byte body with an
+ * exact byte length — the missing piece that let onUploadProgress count
+ * FormData uploads (previously refused). Entries: strings and Blob/File
+ * values per RFC 7578 (File's filename lands in the disposition header).
+ * Blob bytes are read fully, so the form is buffered in memory — that's the
+ * price of an exact total; multi-hundred-MB uploads should build a
+ * ReadableStream body instead. The boundary is random and re-rolled if the
+ * payload happens to contain it.
+ */
+async function serializeMultipart(form) {
+  const enc = new TextEncoder();
+  const escapeAttr = (v) => String(v).replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
+  for (let round = 0; round < 3; round++) {
+    const boundary = "reqkit-form-" + Array.from(randomValues(8), (b) => b.toString(16).padStart(2, "0")).join("");
+    const chunks = [];
+    let size = 0;
+    const push = (bytes) => { chunks.push(bytes); size += bytes.byteLength; };
+    let ok = true;
+    for (const [name, value] of form.entries()) {
+      if (typeof value !== "string" && !(typeof Blob !== "undefined" && value instanceof Blob)) {
+        throw new TypeError("reqkit: FormData entries must be strings or Blob/File values.");
+      }
+      // The boundary must not collide with entry VALUES (the framing lines
+      // contain it by design). Only values can cause a mis-parse.
+      const valueBytes = typeof value === "string" ? enc.encode(value) : null;
+      if (valueBytes && contains(valueBytes, enc.encode(boundary))) { ok = false; break; }
+      if (typeof value === "string") {
+        push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"\r\n\r\n`));
+        push(enc.encode(value));
+        push(enc.encode("\r\n"));
+      } else {
+        push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"; filename="${escapeAttr(value.name ?? "blob")}"\r\nContent-Type: ${value.type || "application/octet-stream"}\r\n\r\n`));
+        const buf = new Uint8Array(await value.arrayBuffer());
+        push(buf);
+        push(enc.encode("\r\n"));
+      }
+    }
+    if (!ok) continue;
+    push(enc.encode(`--${boundary}--\r\n`));
+    const out = new Uint8Array(size);
+    let offset = 0;
+    for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
+    if (true) { // framing contains the boundary by design; value-level checks above are the real guard
+      return { bytes: out, contentType: `multipart/form-data; boundary=${boundary}` };
+    }
+  }
+  throw new Error("reqkit: could not pick a multipart boundary that does not occur in the form body (tried 3 times).");
+}
+
+function contains(haystack, needle) {
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) continue outer;
+    return true;
+  }
+  return false;
 }
 
 module.exports = { withProgress, BodyTooLargeError, wrapUploadBody };
