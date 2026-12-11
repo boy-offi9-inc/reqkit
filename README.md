@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/@boy-offi9-inc/reqkit" aria-label="npm">
-    <img src="https://i.ibb.co/1f63mDTg/logo-wordmark.png" alt="reqkit on npm" width="480" />
+    <img src="assets/logo-wordmark.png" alt="reqkit" width="480" />
   </a>
 </p>
 
