@@ -17,9 +17,9 @@ const root = path.join(__dirname, "..");
 
 // gzip KiB budgets (checked against a FRESH build — CI builds right before this runs).
 const BUDGETS = {
-  "dist/reqkit.mjs": 47, // was 46; v0.19 onChunk streaming + multipart FormData measured 46.2
+  "dist/reqkit.mjs": 49, // was 47; DNS-rebinding pin fix (pinned node transport in ssrfGuard) measured 48.2
   "dist/retry.mjs": 7,
-  "dist/create-fetch.mjs": 34, // was 33; v0.19 async wrapUploadBody call measured 33.1 // was 31; round-2 auth/cache/dedupe fixes measured 31.8 at v0.18.0
+  "dist/create-fetch.mjs": 35, // was 34; same pin fix measured 34.8 // was 33; v0.19 async wrapUploadBody call measured 33.1
   "dist/progress.mjs": 5, // was 4; multipart FormData serializer measured 4.5
   "dist/stream-sse.mjs": 10,
   "dist/paginate.mjs": 6,
