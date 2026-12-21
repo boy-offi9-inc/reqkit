@@ -456,3 +456,18 @@ test("createFetch onResponse may return a replacement Response that short-circui
     await srv.close();
   }
 });
+
+test("createFetch: beforeRetry ctx.response body is not pre-cancelled (L7)", async () => {
+  const srv = await startServer((req, res) => {
+    res.writeHead(503, { "content-type": "text/plain" });
+    res.end("busy");
+  });
+  let bodyState = null;
+  const rf = createFetch({ fetch: srv.fetch, retries: 1, respectRetryAfter: false, baseDelayMs: 1, maxDelayMs: 2,
+    beforeRetry(ctx) { if (ctx.response) bodyState = { bodyUsed: ctx.response.bodyUsed, status: ctx.response.status }; },
+  });
+  await assert.rejects(rf(srv.url), (e) => e instanceof HTTPError || e.status === 503);
+  assert.equal(bodyState.status, 503);
+  assert.equal(bodyState.bodyUsed, false);
+  await srv.close();
+});

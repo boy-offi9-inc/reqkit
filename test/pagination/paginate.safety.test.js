@@ -59,3 +59,26 @@ test("paginateLinks: origins: [] still allows the starting origin", async () => 
   for await (const items of paginateLinks(request, "https://api.test/list", { origins: [] })) pages.push(items);
   assert.deepEqual(pages, [1, 2]);
 });
+
+test("paginateLinks: opts.signal and init.signal combine instead of clobbering", async () => {
+  const { EventEmitter } = require("node:events");
+  const { AbortController } = globalThis;
+  const initAc = new AbortController();
+  const optsAc = new AbortController();
+  const seen = [];
+  const it = paginateLinks(
+    async (url, init) => {
+      seen.push(init.signal);
+      // abort via the INIT signal: must cancel the request even though opts.signal exists
+      initAc.abort();
+      await new Promise((r) => setTimeout(r, 20));
+      if (init.signal.aborted) { const e = new Error("aborted"); e.name = "AbortError"; throw e; }
+      return { ok: true, status: 200, json: async () => ({ items: [1], headers: null }), headers: new Headers(), bodyUsed: true };
+    },
+    "http://x/list",
+    { init: { signal: initAc.signal }, signal: optsAc.signal, getItems: (j) => j.items || [] },
+  );
+  await assert.rejects((async () => { for await (const _ of it) {} }), (e) => e.name === "AbortError" || e.name === "TimeoutError");
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0] instanceof AbortSignal);
+});

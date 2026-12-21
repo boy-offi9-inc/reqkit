@@ -29,6 +29,12 @@ async function withTimeout(fn, ms, opts = {}) {
   }
   signal?.throwIfAborted?.();
 
+  if (ms !== Infinity && (!Number.isFinite(ms) || ms > 2147483647)) {
+    // Node's setTimeout clamps out-of-range delays to 1ms — a 30-day deadline
+    // would otherwise fire instantly as TimeoutError. Fail loud instead.
+    throw new RangeError(`withTimeout: ms must be <= 2147483647 or Infinity, got ${ms}`);
+  }
+
   const controller = new AbortController();
   let timedOut = false;
 

@@ -205,7 +205,11 @@ async function* paginateLinks(request, url, opts = {}) {
   }
 
   async function fetchPage(pageUrl) {
-    const res = await request(pageUrl, { ...init, signal });
+    // opts.signal must NOT clobber init.signal — combine them instead so
+    // either one aborting stops pagination.
+    const signals = [init.signal, signal].filter(Boolean);
+    const mergedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    const res = await request(pageUrl, { ...init, signal: mergedSignal });
     if (!res.ok) throw new HTTPError(res, { method: init.method || "GET", url: pageUrl });
     const items = getItems(await res.json(), res);
     const next = parseLinkHeader(res.headers.get("link"), pageUrl).next;

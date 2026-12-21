@@ -1629,7 +1629,11 @@ async function* paginateLinks(request, url, opts = {}) {
   }
 
   async function fetchPage(pageUrl) {
-    const res = await request(pageUrl, { ...init, signal });
+    // opts.signal must NOT clobber init.signal — combine them instead so
+    // either one aborting stops pagination.
+    const signals = [init.signal, signal].filter(Boolean);
+    const mergedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    const res = await request(pageUrl, { ...init, signal: mergedSignal });
     if (!res.ok) throw new HTTPError(res, { method: init.method || "GET", url: pageUrl });
     const items = getItems(await res.json(), res);
     const next = parseLinkHeader(res.headers.get("link"), pageUrl).next;
@@ -2266,6 +2270,35 @@ module.exports = { createRateLimiter };
 const { RetryAbortedError, sleep } = require("../internal/sleep");
 const { getWaitMsFromHeaders, discardBody } = require("../internal/http");
 
+const SNAPSHOT_CAP = 1024 * 1024; // 1 MB: error bodies for hooks are small
+
+async function snapshotResponse(response) {
+  if (!response || typeof response.clone !== "function") return response;
+  try {
+    const clone = response.clone();
+    const reader = clone.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      chunks.push(value);
+      if (total > SNAPSHOT_CAP) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    const body = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { body.set(c, off); off += c.byteLength; }
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  } catch {
+    return response;
+  }
+}
+
+
 function defaultShouldRetry(err) {
   // Retry thrown errors except deliberate aborts. Narrow it with `shouldRetry`
   // (e.g. network errors only). HTTP *statuses* aren't errors with fetch, so
@@ -2519,8 +2552,16 @@ async function withRetry(fn, opts = {}) {
       const waitMs = planWait(defaultMs, attempt, undefined, result);
       if (waitMs === null) return result;
 
+      if (onRetry) {
+        // Hand the hook a SNAPSHOT: the real response's body is cancelled below
+        // (freeing the connection during backoff), but beforeRetry's
+        // ctx.response must still be readable — a cancelled body reports
+        // bodyUsed=true per the fetch spec. The clone is drained into a
+        // capped buffer so the tee can't hold the connection open; huge error
+        // bodies give up the tail (headers/status stay exact either way).
+        onRetry(undefined, attempt, waitMs, { reason: "result", result: await snapshotResponse(result), status: result && result.status });
+      }
       await discardBody(result);
-      if (onRetry) onRetry(undefined, attempt, waitMs, { reason: "result", result, status: result && result.status });
       await sleep(waitMs, loopSignal).catch((sleepErr) => {
         if (loopSignal?.aborted) throwReasonOr(loopSignal.reason, sleepErr);
         throw sleepErr;
@@ -2661,6 +2702,12 @@ async function withTimeout(fn, ms, opts = {}) {
     throw new TypeError("withTimeout: `ms` must be a non-negative number (or Infinity)");
   }
   signal?.throwIfAborted?.();
+
+  if (ms !== Infinity && (!Number.isFinite(ms) || ms > 2147483647)) {
+    // Node's setTimeout clamps out-of-range delays to 1ms — a 30-day deadline
+    // would otherwise fire instantly as TimeoutError. Fail loud instead.
+    throw new RangeError(`withTimeout: ms must be <= 2147483647 or Infinity, got ${ms}`);
+  }
 
   const controller = new AbortController();
   let timedOut = false;

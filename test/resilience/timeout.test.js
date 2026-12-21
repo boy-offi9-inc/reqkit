@@ -81,3 +81,12 @@ test("withTimeout still reports TimeoutError (not the external abort) on timeout
     (err) => err.name === "TimeoutError"
   );
 });
+
+test("withTimeout: huge ms fails loud with RangeError instead of instant TimeoutError", async () => {
+  await assert.rejects(
+    withTimeout(async () => "done", 3e9),
+    (e) => e instanceof RangeError,
+  );
+  // and a sane ms still works
+  assert.equal(await withTimeout(async () => "ok", 50), "ok");
+});
