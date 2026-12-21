@@ -182,6 +182,31 @@ function defaultGetItems(data) {
  *   `code: "PAGINATE_CROSS_ORIGIN"` — a server could otherwise steer your requests (and any
  *   credentials in `init`) to a third party. The check is skipped only when no origin can be determined.
  */
+
+// Fallback combiner for runtimes without AbortSignal.any (Node <18.17, jsdom):
+// one parent controller, each input signal's abort forwarded to it. Returns a
+// dispose() — without it every page wires fresh listeners onto the same
+// long-lived signals and a long crawl accumulates them (Node warns at 11).
+function combineSignals(signals) {
+  const controller = new AbortController();
+  const forwards = [];
+  for (const s of signals) {
+    if (s.aborted) {
+      controller.abort(s.reason);
+      return { signal: controller.signal, dispose: () => {} };
+    }
+    const forward = () => controller.abort(s.reason);
+    s.addEventListener("abort", forward, { once: true });
+    forwards.push([s, forward]);
+  }
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const [s, forward] of forwards) s.removeEventListener("abort", forward);
+    },
+  };
+}
+
 async function* paginateLinks(request, url, opts = {}) {
   const { getItems = defaultGetItems, init = {}, signal } = opts;
 
@@ -206,10 +231,27 @@ async function* paginateLinks(request, url, opts = {}) {
 
   async function fetchPage(pageUrl) {
     // opts.signal must NOT clobber init.signal — combine them instead so
-    // either one aborting stops pagination.
+    // either one aborting stops pagination. AbortSignal.any needs Node
+    // >=18.17 / non-jsdom runtimes; wire a manual combiner when missing.
     const signals = [init.signal, signal].filter(Boolean);
-    const mergedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
-    const res = await request(pageUrl, { ...init, signal: mergedSignal });
+    let mergedSignal;
+    let dispose = () => {};
+    if (signals.length > 1) {
+      const combined =
+        typeof AbortSignal.any === "function"
+          ? { signal: AbortSignal.any(signals), dispose: () => {} }
+          : combineSignals(signals);
+      mergedSignal = combined.signal;
+      dispose = combined.dispose;
+    } else {
+      mergedSignal = signals[0];
+    }
+    let res;
+    try {
+      res = await request(pageUrl, { ...init, signal: mergedSignal });
+    } finally {
+      dispose();
+    }
     if (!res.ok) throw new HTTPError(res, { method: init.method || "GET", url: pageUrl });
     const items = getItems(await res.json(), res);
     const next = parseLinkHeader(res.headers.get("link"), pageUrl).next;

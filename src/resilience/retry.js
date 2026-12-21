@@ -16,7 +16,10 @@ async function snapshotResponse(response) {
       total += value.byteLength;
       chunks.push(value);
       if (total > SNAPSHOT_CAP) {
-        await reader.cancel().catch(() => {});
+        // Fire-and-forget: on in-memory (mock) responses reader.cancel() can
+        // never settle, and awaiting a handle-less promise lets Node exit
+        // silently mid-flight. The dangling promise doesn't keep the loop alive.
+        Promise.resolve(reader.cancel()).catch(() => {});
         break;
       }
     }
