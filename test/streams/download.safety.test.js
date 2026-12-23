@@ -137,8 +137,14 @@ test("downloadResumable: caller maxDelayMs caps a hostile Retry-After (DL-4)", a
 test("serializeMultipart: a Blob containing the boundary fails loud, never forges fields (PR-1)", async () => {
   const { wrapUploadBody } = require("../../src/streams/progress");
   // Pin crypto so the boundary is a known value, then make the Blob contain it.
-  const real = globalThis.crypto.getRandomValues;
-  globalThis.crypto.getRandomValues = (arr) => { arr.fill(0xab); return arr; };
+  // Node 20+ defines globalThis.crypto as a getter WITHOUT a setter — assigning
+  // it silently no-ops, so mutate the inner webcrypto object instead. Node 18
+  // has no global crypto at all: create one (randomValues reads it live).
+  const stubFn = (arr) => { arr.fill(0xab); return arr; };
+  const hadCrypto = typeof globalThis.crypto !== "undefined";
+  const realGetRandomValues = hadCrypto ? globalThis.crypto.getRandomValues : null;
+  if (hadCrypto) globalThis.crypto.getRandomValues = stubFn;
+  else globalThis.crypto = { getRandomValues: stubFn };
   try {
     const boundary = "reqkit-form-" + Buffer.alloc(8, 0xab).toString("hex");
     const form = new FormData();
@@ -149,7 +155,8 @@ test("serializeMultipart: a Blob containing the boundary fails loud, never forge
       (e) => /boundary/.test(e.message),
     );
   } finally {
-    globalThis.crypto.getRandomValues = real;
+    if (hadCrypto) globalThis.crypto.getRandomValues = realGetRandomValues;
+    else delete globalThis.crypto;
   }
 });
 
