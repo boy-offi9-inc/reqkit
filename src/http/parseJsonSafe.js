@@ -3,8 +3,10 @@
  * Returns { data, error } — exactly one is non-null.
  *
  * @param {Response | string} input
+ * @param {(text: string) => any} [parseJson] - custom parser (ky-parity);
+ *   defaults to JSON.parse. A parser that throws lands in `error`.
  */
-async function parseJsonSafe(input) {
+async function parseJsonSafe(input, parseJson) {
   let text;
   try {
     text = typeof input === "string" ? input : await input.text();
@@ -17,7 +19,7 @@ async function parseJsonSafe(input) {
   }
 
   try {
-    return { data: JSON.parse(text), error: null };
+    return { data: (parseJson || JSON.parse)(text), error: null };
   } catch (err) {
     return { data: null, error: err };
   }

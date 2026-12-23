@@ -6,7 +6,7 @@ export interface JsonSafeResult<T = unknown> {
   error: Error | null;
 }
 
-export function parseJsonSafe<T = unknown>(input: Response | string): Promise<JsonSafeResult<T>>;
+export function parseJsonSafe<T = unknown>(input: Response | string, parseJson?: (text: string) => T): Promise<JsonSafeResult<T>>;
 
 export function buildQuery(params: Record<string, unknown> | null | undefined): string;
 
@@ -101,6 +101,12 @@ export interface CreateFetchDefaults {
   onResponse?: (ctx: FetchHookContext & { response: Response }) => void | Promise<void>;
   beforeRetry?: (ctx: BeforeRetryContext) => void | Promise<void>;
   onUploadProgress?: (progress: import("./streams").UploadProgress) => void;
+  /** Reports response-body bytes as the caller reads the body (null total/percent without content-length). */
+  onDownloadProgress?: (progress: import("./streams").UploadProgress) => void;
+  /** Runs once per call that ends in a throw. Return value ignored; hook throws are swallowed. */
+  onError?: (ctx: FetchHookContext & { method: string; error: unknown }) => void | Promise<void>;
+  /** ky-parity custom JSON parser used by request.json(); defaults to JSON.parse. */
+  parseJson?: (text: string) => unknown;
   /** One callback for everything that happens. Errors thrown by the handler are ignored. */
   onEvent?: (event: FetchEvent) => void | Promise<void>;
 }
@@ -117,6 +123,8 @@ export interface ReqkitRequestInit extends Omit<RequestInit, "headers" | "cache"
   hedge?: boolean | HedgeConfig;
   /** `false`/"no-store" bypass the cache; "reload" skips the read but refreshes the entry. */
   cache?: false | "no-store" | "reload" | (string & {});
+  /** ky-parity per-call JSON parser override for request.json(). */
+  parseJson?: (text: string) => unknown;
   /** Accept any method string (fetch allows custom methods beyond the standard set). */
   method?: string;
 }

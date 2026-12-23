@@ -17,9 +17,9 @@ const root = path.join(__dirname, "..");
 
 // gzip KiB budgets (checked against a FRESH build — CI builds right before this runs).
 const BUDGETS = {
-  "dist/reqkit.mjs": 50, // was 49; retry snapshot + paginate signal fallback measured 49.4
+  "dist/reqkit.mjs": 51, // was 50; onError + onDownloadProgress + parseJson measured 50.4
   "dist/retry.mjs": 7,
-  "dist/create-fetch.mjs": 36, // was 35; same additions measured 35.5 // was 33; v0.19 async wrapUploadBody call measured 33.1
+  "dist/create-fetch.mjs": 37, // was 36; same features measured 36.6 // was 33; v0.19 async wrapUploadBody call measured 33.1
   "dist/progress.mjs": 5, // was 4; multipart FormData serializer measured 4.5
   "dist/stream-sse.mjs": 10,
   "dist/paginate.mjs": 6,

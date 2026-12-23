@@ -471,3 +471,81 @@ test("createFetch: beforeRetry ctx.response body is not pre-cancelled (L7)", asy
   assert.equal(bodyState.bodyUsed, false);
   await srv.close();
 });
+
+test("createFetch onError: fires once per failed call; hook throw never masks the error", async () => {
+  const srv = await startServer((req, res) => {
+    res.writeHead(503); res.end("busy");
+  });
+  const seen = [];
+  const rf = createFetch({ fetch: srv.fetch, retries: 0,
+    onError(ctx) {
+      seen.push({ url: ctx.url, method: ctx.method, name: ctx.error && ctx.error.name });
+      throw new Error("hook crash must not mask the real error");
+    },
+  });
+  await assert.rejects(rf(srv.url), (e) => e.name === "HTTPError" && e.status === 503);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].method, "GET");
+  assert.equal(seen[0].name, "HTTPError");
+  // success path: no onError
+  const srv2 = await startServer((req, res) => { res.writeHead(200); res.end("ok"); });
+  const rf2 = createFetch({ fetch: srv2.fetch, onError: () => seen.push("bad") });
+  await rf2(srv2.url);
+  assert.equal(seen.length, 1);
+  await srv.close(); await srv2.close();
+});
+
+test("createFetch onDownloadProgress: counts as the caller reads; total/percent from content-length", async () => {
+  const body = "y".repeat(1000);
+  const srv = await startServer((req, res) => {
+    res.writeHead(200, { "content-length": String(body.length) });
+    res.end(body);
+  });
+  const events = [];
+  const rf = createFetch({ fetch: srv.fetch, onDownloadProgress: (p) => events.push({ ...p }) });
+  const res = await rf(srv.url);
+  assert.equal(events.length, 0, "no progress until the caller reads");
+  const text = await res.text();
+  assert.equal(text.length, 1000);
+  assert.ok(events.length > 0);
+  const last = events[events.length - 1];
+  assert.equal(last.loaded, 1000);
+  assert.equal(last.total, 1000);
+  assert.equal(last.percent, 100);
+  assert.ok(last.loaded >= events[0].loaded, "loaded is monotonic");
+  await srv.close();
+});
+
+test("createFetch onDownloadProgress: null total/percent without content-length", async () => {
+  const srv = await startServer((req, res) => {
+    // two writes force chunked encoding — a single res.end() would let Node
+    // add Content-Length itself and defeat the point of this test
+    res.writeHead(200);
+    res.write("chunk");
+    res.end("y");
+  });
+  const events = [];
+  const rf = createFetch({ fetch: srv.fetch, onDownloadProgress: (p) => events.push({ ...p }) });
+  const res = await rf(srv.url);
+  await res.text();
+  assert.ok(events.length > 0);
+  assert.equal(events[events.length - 1].total, null);
+  assert.equal(events[events.length - 1].percent, null);
+  assert.equal(events[events.length - 1].loaded, 6);
+  await srv.close();
+});
+
+test("createFetch parseJson: per-call override wins over instance default; parser errors surface", async () => {
+  const srv = await startServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ a: 1 }));
+  });
+  const rf = createFetch({ fetch: srv.fetch, parseJson: () => "default-parser" });
+  assert.equal(await rf.json(srv.url), "default-parser");
+  assert.deepEqual(await rf.json(srv.url, { parseJson: (t) => JSON.parse(t) }), { a: 1 });
+  await assert.rejects(
+    rf.json(srv.url, { parseJson: () => { throw new Error("nope"); } }),
+    /nope/,
+  );
+  await srv.close();
+});

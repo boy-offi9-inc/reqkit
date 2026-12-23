@@ -302,6 +302,56 @@ const { withHedge } = require("../resilience/hedge");
 const { createLatencyTracker } = require("./latency");
 const { buildQuery } = require("./buildQuery");
 const { parseJsonSafe } = require("./parseJsonSafe");
+
+// Wraps a Response so that reading its body emits download progress. The count
+// is driven by the caller's own reads (TransformStream), so there is no
+// background drain to leak; total comes from content-length when present.
+function wrapDownloadProgress(response, onProgress) {
+  // No pipeThrough+new Response here: undici's brand check rejects streams
+  // re-wrapped that way. A hand-pumped ReadableStream is accepted, and the
+  // count still only advances when the caller reads — nothing runs in the
+  // background, so an abandoned response leaks nothing.
+  try {
+    const totalHeader = response.headers.get("content-length");
+    const total = totalHeader === null ? null : Number(totalHeader);
+    let loaded = 0;
+    const report = () => {
+      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
+      try {
+        onProgress({ loaded, total, percent });
+      } catch { /* a progress handler must not kill the stream */ }
+    };
+    const source = response.body.getReader();
+    // HWM 0: pull runs only when the consumer actually reads. The default
+    // HWM 1 prefetches a chunk at construction, which would report progress
+    // before the caller has consumed anything.
+    const counted = new ReadableStream(
+      {
+        async pull(controller) {
+          const { done, value } = await source.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          loaded += value.byteLength;
+          report();
+          controller.enqueue(value);
+        },
+        cancel(reason) {
+          return source.cancel(reason);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(counted, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } catch {
+    return response; // exotic body — serve it uncounted rather than break the request
+  }
+}
 const { normalizeError } = require("../errors/normalizeError");
 const { HTTPError } = require("../errors/HTTPError");
 const { createSsrfGuard } = require("../security/ssrfGuard");
@@ -473,6 +523,14 @@ function mergeDefaults(base, extra) {
  *   bodies throw a TypeError — their byte length can't be counted without
  *   serializing them. The body travels as a stream (`duplex: "half"`); the
  *   content-length header is preserved when the total is known.
+ * @param {(progress: { loaded: number, total: number | null, percent: number | null }) => void} [defaults.onDownloadProgress]
+ *   reports response-body bytes as the CALLER reads the body — an unconsumed
+ *   response reports nothing. `total`/`percent` are null without a
+ *   content-length header.
+ * @param {(ctx: {url: string, init: object, method: string, error: any}) => void | Promise<void>} [defaults.onError]
+ *   runs once per call that ends in a throw (HTTPError, network, timeout,
+ *   abort). Return value is ignored; a throw from the hook is swallowed so it
+ *   can never mask the real error.
  */
 function createFetch(defaults = {}) {
   const {
@@ -494,6 +552,9 @@ function createFetch(defaults = {}) {
     onResponse,
     beforeRetry,
     onUploadProgress,
+    onDownloadProgress,
+    onError,
+    parseJson: defaultParseJson,
     onEvent,
   } = defaults;
 
@@ -661,6 +722,7 @@ function createFetch(defaults = {}) {
     const {
       query,
       json,
+      parseJson,
       timeout = defaultTimeout,
       retry: retryOpt,
       throwHttpErrors = defaultThrow,
@@ -699,6 +761,7 @@ function createFetch(defaults = {}) {
     const finalMethod = String(ctx.init.method || method).toUpperCase();
     state.url = ctx.url;
     state.method = finalMethod;
+    state.init = ctx.init;
     emitEvent({ type: "request", url: ctx.url, method: finalMethod });
 
     // --- auth: attach the current token (unless the caller set the header) ----
@@ -952,6 +1015,13 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
       if (throwHttpErrors && !response.ok) {
         throw new HTTPError(response, { method: finalMethod, url: ctx.url });
       }
+      // ky-parity download progress: only wrap a response we hand to the
+      // caller. Progress fires as the CALLER reads the body (a TransformStream
+      // counts chunks passing through) — an unconsumed response reports
+      // nothing instead of leaking a buffered tee.
+      if (onDownloadProgress && response.body && !response.bodyUsed) {
+        response = wrapDownloadProgress(response, onDownloadProgress);
+      }
       return response;
     };
 
@@ -1084,6 +1154,13 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
           hedges: state.hedges,
         });
       }
+      // ky-parity onError: telemetry for the caller-supplied failure. The hook
+      // MUST NOT mask the real error — its own throws are swallowed.
+      if (onError) {
+        try {
+          await onError({ url: state.url, init: state.init, method: state.method, error });
+        } catch { /* never surface hook failures over the real one */ }
+      }
       throw error;
     }
   }
@@ -1094,7 +1171,9 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
   /** Like `request`, but resolves to the parsed JSON body (null for an empty body). */
   request.json = async (input, init) => {
     const response = await request(input, init);
-    const { data, error } = await parseJsonSafe(response);
+    // ky-parity parseJson: per-call override, else the instance default.
+    const parse = (init && init.parseJson) || defaultParseJson;
+    const { data, error } = await parseJsonSafe(response, parse);
     if (error) throw error;
     return data;
   };
@@ -1176,8 +1255,10 @@ module.exports = { createLatencyTracker };
  * Returns { data, error } — exactly one is non-null.
  *
  * @param {Response | string} input
+ * @param {(text: string) => any} [parseJson] - custom parser (ky-parity);
+ *   defaults to JSON.parse. A parser that throws lands in `error`.
  */
-async function parseJsonSafe(input) {
+async function parseJsonSafe(input, parseJson) {
   let text;
   try {
     text = typeof input === "string" ? input : await input.text();
@@ -1190,7 +1271,7 @@ async function parseJsonSafe(input) {
   }
 
   try {
-    return { data: JSON.parse(text), error: null };
+    return { data: (parseJson || JSON.parse)(text), error: null };
   } catch (err) {
     return { data: null, error: err };
   }

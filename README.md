@@ -596,6 +596,9 @@ Verb shorthands are on the instance too: `api.get(url)`, `api.post(url, init)`, 
 | `onRequest(ctx)` | — | once per call; may mutate `ctx.url` / `ctx.init` (e.g. add a header) |
 | `onResponse(ctx)` | — | once per call, with the final response, before `HTTPError` is thrown. May return a `Response` to replace it (short-circuits `throwHttpErrors`) |
 | `onUploadProgress(progress)` | — | request-body progress: `{ loaded, total, percent }`. Body travels as a counting stream; `content-length` kept when the total is known. FormData bodies are serialized to multipart in memory with an exact total |
+| `onDownloadProgress(progress)` | — | response-body progress: `{ loaded, total, percent }`, counted as **you** read the body (`res.text()`, `res.json()`, manual reads). An unconsumed response reports nothing. `total`/`percent` are null without `content-length` |
+| `onError(ctx)` | — | once per call that ends in a throw: `{ url, init, method, error }` (HTTPError, network, timeout, abort). Telemetry only — return value ignored, hook throws are swallowed so they can't mask the real error |
+| `parseJson(text)` | `JSON.parse` | ky-parity custom JSON parser for `request.json()` — set per instance or per call (`{ parseJson }` in the init) |
 | `beforeRetry(ctx)` | — | before each replayed attempt, after the backoff wait: `{ url, init, method, attempt, error?, response?, reason, delayMs }`. May mutate `init`; a throw aborts the retry loop |
 | `onEvent(event)` | — | one callback for everything that happens — see [Events and logging](#events-and-logging) |
 
