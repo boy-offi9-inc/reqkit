@@ -59,8 +59,8 @@ Bundle sizes, per-subpath payloads and the CI size budget are measured, not clai
 Every helper is also a standalone subpath — importing one pays only for that helper and its own internals:
 
 ```js
-import { withRetry } from "@boy-offi9-inc/reqkit/retry";        // 17 kB
-import { withTimeout } from "@boy-offi9-inc/reqkit/timeout";    // 3 kB
+import { withRetry } from "@boy-offi9-inc/reqkit/retry";        // 6.8 kB gzip
+import { withTimeout } from "@boy-offi9-inc/reqkit/timeout";    // 1.6 kB gzip
 import { createCircuitBreaker } from "@boy-offi9-inc/reqkit/circuit-breaker";
 import { createFetch } from "@boy-offi9-inc/reqkit/create-fetch";
 ```
