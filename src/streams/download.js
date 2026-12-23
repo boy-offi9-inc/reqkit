@@ -108,8 +108,16 @@ async function downloadResumable(url, opts = {}) {
       // Range offsets count encoded bytes, so ask for an uncompressed body.
       if (!reqHeaders.has("accept-encoding")) reqHeaders.set("accept-encoding", "identity");
       if (loaded > 0) {
-        reqHeaders.set("range", `bytes=${loaded}-`);
-        if (validator) reqHeaders.set("if-range", validator);
+        if (!validator) {
+          // DL-2: no strong ETag / Last-Modified — an unvalidated Range could
+          // stitch two different files together and still pass every offset
+          // check. Restart from byte 0 instead of gambling.
+          chunks.length = 0;
+          loaded = 0;
+        } else {
+          reqHeaders.set("range", `bytes=${loaded}-`);
+          reqHeaders.set("if-range", validator);
+        }
       }
 
       const res = await fetchFn(url, { headers: reqHeaders, signal });
@@ -165,6 +173,20 @@ async function downloadResumable(url, opts = {}) {
         validator = etag && !etag.startsWith("W/") ? etag : res.headers.get("last-modified");
       }
 
+      // DL-1: a resume response may reveal the true total even when the first
+      // attempt couldn't (chunked body, no Content-Length). Without adopting
+      // it, a truncated resume passes the incomplete check and returns a
+      // silently short file as success.
+      if (total === null && !encoded && loaded > 0) {
+        const range = res.status === 206 ? parseContentRange(res.headers.get("content-range")) : null;
+        if (range && typeof range.total === "number") {
+          total = range.total;
+        } else {
+          const length = Number(res.headers.get("content-length"));
+          if (res.headers.has("content-length") && Number.isFinite(length)) total = loaded + length;
+        }
+      }
+
       if (maxBytes !== undefined && total !== null && total > maxBytes) {
         await res.body?.cancel?.().catch(() => {});
         throw new BodyTooLargeError(maxBytes);
@@ -173,11 +195,15 @@ async function downloadResumable(url, opts = {}) {
       if (!res.body || typeof res.body.getReader !== "function") {
         const buf = new Uint8Array(await res.arrayBuffer());
         if (maxBytes !== undefined && buf.byteLength > maxBytes) throw new BodyTooLargeError(maxBytes);
-        if (buffering) chunks.push(buf);
-        if (onChunk) onChunk(buf, { offset: loaded, loaded: loaded + buf.byteLength, total });
-        loaded += buf.byteLength;
-        total = total ?? loaded;
-        report();
+        if (buf.byteLength > 0) {
+          // A zero-length body (204, content-length 0) reports via the DL-3
+          // completion report below — an empty chunk event is just noise.
+          if (buffering) chunks.push(buf);
+          if (onChunk) onChunk(buf, { offset: loaded, loaded: loaded + buf.byteLength, total });
+          loaded += buf.byteLength;
+          total = total ?? loaded;
+          report();
+        }
       } else {
         const reader = res.body.getReader();
         const onAbort = () => reader.cancel(signal.reason).catch(() => {});
@@ -200,6 +226,11 @@ async function downloadResumable(url, opts = {}) {
           if (!finished) reader.cancel().catch(() => {});
         }
       }
+
+      // DL-3: a zero-byte body still reports its completion, like the upload
+      // and withProgress paths do — no events at all is indistinguishable
+      // from "progress broken".
+      if (loaded === 0 && total === 0) report();
 
       if (total !== null && loaded < total) {
         // Stream ended early without an error (some servers just close the socket).
@@ -227,7 +258,7 @@ async function downloadResumable(url, opts = {}) {
       let delayMs = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
       if (err instanceof HTTPError) {
         const headerMs = getWaitMsFromHeaders(err.response && err.response.headers);
-        if (headerMs !== null) delayMs = Math.min(headerMs, 60000);
+        if (headerMs !== null) delayMs = Math.min(headerMs, maxDelayMs);
       }
       attempt++;
       if (onRetry) onRetry(err, attempt, delayMs, { resumeFrom: loaded });

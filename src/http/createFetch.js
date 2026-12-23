@@ -62,7 +62,7 @@ const { createSsrfGuard } = require("../security/ssrfGuard");
 const { createRateLimiter } = require("../resilience/rateLimiter");
 const { createCircuitBreaker } = require("../resilience/circuitBreaker");
 const { createMemoryCache } = require("./cache/memoryCache");
-const { cacheKey, snapshotResponse, entryToResponse } = require("./cache/entry");
+const { cacheKey, snapshotResponse, entryToResponse, storeIfNewer } = require("./cache/entry");
 const { discardBody, getOrigin } = require("../internal/http");
 
 const DEFAULT_RETRY_STATUS_CODES = [408, 425, 429, 500, 502, 503, 504];
@@ -734,12 +734,14 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
       entry = (await cacheCfg.store.get(key)) || null;
       if (entry) {
         const age = Date.now() - entry.storedAt;
-        if (age < cacheCfg.ttl) {
+        // no-cache / max-age=0+must-revalidate: never served fresh — revalidated
+        // conditionally on every use (fall through to the network call below).
+        if (age < cacheCfg.ttl && !entry.mustRevalidate) {
           emit("hit", ctx.url);
           state.cache = "hit";
           return finish(entryToResponse(entry));
         }
-        if (age < cacheCfg.ttl + cacheCfg.staleWhileRevalidate) {
+        if (!entry.mustRevalidate && age < cacheCfg.ttl + cacheCfg.staleWhileRevalidate) {
           emit("stale", ctx.url);
           state.cache = "stale";
           if (!revalidating.has(key)) {
@@ -749,8 +751,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
               try {
                 const res = await network(conditionalHeaders(staleEntry), undefined);
                 if (res.status === 304) {
+                  const vintageAt = staleEntry.storedAt;
                   staleEntry.storedAt = Date.now();
-                  await cacheCfg.store.set(key, staleEntry);
+                  // A concurrent request may have stored a fresher body while
+                  // this revalidation ran — a late 304 must not resurrect the
+                  // stale copy over it.
+                  await storeIfNewer(cacheCfg.store, key, staleEntry, vintageAt);
                   emit("revalidated", ctx.url);
                   await discardBody(res);
                 } else if (res.status === 200) {
@@ -781,7 +787,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
       // Surface the retry deadline as its own error, not retry internals.
       if (err instanceof DeadlineError || (err && err.name === "DeadlineError")) throw err;
       // The network failed but we still hold a usable copy: serve it (never for a deliberate abort).
-      if (entry && withinStaleIfError(entry) && !(signal && signal.aborted) && !(err && err.name === "AbortError")) {
+      if (entry && !entry.mustRevalidate && withinStaleIfError(entry) && !(signal && signal.aborted) && !(err && err.name === "AbortError")) {
         emit("stale-if-error", ctx.url);
         state.cache = "stale-if-error";
         return finish(entryToResponse(entry));
@@ -811,7 +817,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     }
 
     // The server answered, but with an error, and we still hold a usable copy.
-    if (useCache && entry && response.status >= 500 && withinStaleIfError(entry)) {
+    if (useCache && entry && !entry.mustRevalidate && response.status >= 500 && withinStaleIfError(entry)) {
       await discardBody(response);
       emit("stale-if-error", ctx.url);
       state.cache = "stale-if-error";
@@ -820,11 +826,14 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
 
     if (useCache) {
       if (response.status === 304 && entry) {
+        const vintageAt = entry.storedAt;
         entry.storedAt = Date.now();
         // A store hiccup must not fail a request whose fresh-enough body
         // is in hand — every other cache write swallows store errors too.
+        // storeIfNewer also refuses to clobber a concurrently-stored fresher
+        // body with this revalidated snapshot.
         try {
-          await cacheCfg.store.set(key, entry);
+          await storeIfNewer(cacheCfg.store, key, entry, vintageAt);
         } catch { /* keep serving the entry we have */ }
         emit("revalidated", ctx.url);
         state.cache = "revalidated";

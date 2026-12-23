@@ -281,17 +281,17 @@ async function serializeMultipart(form) {
         throw new TypeError("reqkit: FormData entries must be strings or Blob/File values.");
       }
       // The boundary must not collide with entry VALUES (the framing lines
-      // contain it by design). Only values can cause a mis-parse.
-      const valueBytes = typeof value === "string" ? enc.encode(value) : null;
-      if (valueBytes && contains(valueBytes, enc.encode(boundary))) { ok = false; break; }
+      // contain it by design). Blob bytes are checked too: a Blob containing
+      // the boundary forges part framing exactly like a string can.
+      const valueBytes = typeof value === "string" ? enc.encode(value) : new Uint8Array(await value.arrayBuffer());
+      if (contains(valueBytes, enc.encode(boundary))) { ok = false; break; }
       if (typeof value === "string") {
         push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"\r\n\r\n`));
-        push(enc.encode(value));
+        push(valueBytes);
         push(enc.encode("\r\n"));
       } else {
         push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"; filename="${escapeAttr(value.name ?? "blob")}"\r\nContent-Type: ${value.type || "application/octet-stream"}\r\n\r\n`));
-        const buf = new Uint8Array(await value.arrayBuffer());
-        push(buf);
+        push(valueBytes);
         push(enc.encode("\r\n"));
       }
     }

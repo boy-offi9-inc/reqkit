@@ -404,3 +404,85 @@ test("circuitBreaker: accepts a per-url function and extend() shares breakers wi
     await srv.close();
   }
 });
+
+test("cache: a late 304 revalidation must not clobber a concurrently-stored fresher body", async () => {
+  const { startServer } = require("../helpers/server");
+  const { createFetch } = require("../../src");
+  let version = 1;
+  const srv = await startServer((req, res) => {
+    if (req.headers["if-none-match"]) {
+      // hold the 304 so the concurrent reload's 200 lands first
+      setTimeout(() => { res.writeHead(304, { etag: `"v${version}"` }); res.end(); }, 120);
+    } else {
+      res.writeHead(200, { etag: `"v${version}"`, "content-type": "text/plain" });
+      res.end(`v${version}`);
+    }
+  });
+  const store = new Map();
+  const cacheStore = { get: async (k) => store.get(k), set: async (k, v) => store.set(k, v) };
+  const rf = createFetch({ fetch: srv.fetch, cache: { store: cacheStore, ttl: 50, staleWhileRevalidate: 5000 } });
+  const first = await (await rf(srv.url + "/a")).text();
+  assert.equal(first, "v1");
+  await new Promise((r) => setTimeout(r, 60)); // TTL expired, inside SWR window
+  version = 2;
+  // B: serves stale v1 and starts a slow background 304 revalidation
+  const swr = rf(srv.url + "/a").then((r) => r.text()).catch(() => "ERR");
+  // A: forced reload stores v2 while B's revalidation is in flight
+  const reload = rf(srv.url + "/a", { cache: "reload" }).then((r) => r.text()).catch(() => "ERR");
+  const [b, a] = await Promise.all([swr, reload]);
+  await new Promise((r) => setTimeout(r, 250)); // let the late 304 land
+  const third = await (await rf(srv.url + "/a")).text();
+  assert.equal(a, "v2", "forced reload sees the fresh body");
+  assert.equal(third, "v2", `late 304 must not resurrect the stale body, got ${third}`);
+  await srv.close();
+});
+
+test("cache: Cache-Control no-cache is revalidated before reuse, never served fresh", async () => {
+  const { startServer } = require("../helpers/server");
+  const { createFetch } = require("../../src");
+  let hits = 0;
+  const srv = await startServer((req, res) => {
+    hits++;
+    res.writeHead(200, { "cache-control": "no-cache", etag: '"w1"', "content-type": "text/plain" });
+    res.end(`n${hits}`);
+  });
+  const store = new Map();
+  const rf = createFetch({ fetch: srv.fetch, cache: { store: { get: async (k) => store.get(k), set: async (k, v) => store.set(k, v) }, ttl: 60000 } });
+  const a = await (await rf(srv.url)).text();
+  const b = await (await rf(srv.url)).text();
+  assert.equal(a, "n1");
+  assert.equal(b, "n2", `no-cache must revalidate, got ${b}`);
+  assert.equal(hits, 2);
+  await srv.close();
+});
+
+test("createMockFetch: a Request-object body is recorded (body + json)", async () => {
+  const { createMockFetch } = require("../../src/testing/createMockFetch");
+  const mock = createMockFetch();
+  mock.on("POST", "*").reply(200);
+  await mock.fetch(new Request("https://h/o", { method: "POST", body: '{"a":1}', headers: { "content-type": "application/json" } }));
+  assert.equal(mock.calls[0].body, '{"a":1}');
+  assert.deepEqual(mock.calls[0].json, { a: 1 });
+});
+
+test("createMockFetch: same query params in a different order match (extra params do not)", async () => {
+  const { createMockFetch } = require("../../src/testing/createMockFetch");
+  const mock = createMockFetch();
+  mock.on("GET", "/x?a=1&b=2").reply(200, "ordered");
+  const reordered = await mock.fetch("https://h/x?b=2&a=1");
+  assert.equal(await reordered.text(), "ordered");
+  await assert.rejects(mock.fetch("https://h/x?a=1&b=2&c=3"), /no mock registered/);
+});
+
+test("createMockFetch: an unconsumed replyOnce beats an earlier shadowing fallback", async () => {
+  const { createMockFetch } = require("../../src/testing/createMockFetch");
+  const mock = createMockFetch();
+  mock.on("GET", "/x").reply(200, "generic");
+  mock.on("GET", "/x").replyOnce(201, "special");
+  const r1 = await mock.fetch("https://h/x");
+  const r2 = await mock.fetch("https://h/x");
+  assert.equal(r1.status, 201);
+  assert.equal(await r1.text(), "special");
+  assert.equal(r2.status, 200);
+  assert.equal(await r2.text(), "generic");
+});

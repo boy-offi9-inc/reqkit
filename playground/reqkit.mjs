@@ -236,7 +236,28 @@ async function snapshotResponse(response, maxBodyBytes = DEFAULT_MAX_BODY_BYTES)
     storedAt: Date.now(),
     etag: response.headers.get("etag"),
     lastModified: response.headers.get("last-modified"),
+    // no-cache / max-age=0+must-revalidate: still storable, but every reuse
+    // needs a conditional revalidation — never served fresh from the cache.
+    mustRevalidate:
+      /\bno-cache\b/.test(cacheControl) ||
+      (/\bmax-age=0\b/.test(cacheControl) && /\bmust-revalidate\b/.test(cacheControl)),
   };
+}
+
+/**
+ * Writes a revalidated entry back, unless a concurrent request already stored
+ * something NEWER under the same key (a late 304 must not resurrect a stale
+ * body over a fresh one). `vintageAt` is the revalidated entry's PRE-bump
+ * storedAt: a current entry newer than that means the body this 304 refreshes
+ * is itself outdated. Returns true when the entry was stored.
+ */
+async function storeIfNewer(store, key, entry, vintageAt) {
+  try {
+    const current = await store.get(key);
+    if (current && Number(current.storedAt) > Number(vintageAt ?? entry.storedAt)) return false;
+  } catch { /* unreadable current entry — overwrite is the safe default */ }
+  await store.set(key, entry);
+  return true;
 }
 
 function entryToResponse(entry) {
@@ -247,7 +268,7 @@ function entryToResponse(entry) {
   });
 }
 
-module.exports = { cacheKey, snapshotResponse, entryToResponse, DEFAULT_MAX_BODY_BYTES };
+module.exports = { cacheKey, snapshotResponse, entryToResponse, storeIfNewer, DEFAULT_MAX_BODY_BYTES };
 
 },
 "http/cache/memoryCache": function (module, exports, require) {
@@ -358,7 +379,7 @@ const { createSsrfGuard } = require("../security/ssrfGuard");
 const { createRateLimiter } = require("../resilience/rateLimiter");
 const { createCircuitBreaker } = require("../resilience/circuitBreaker");
 const { createMemoryCache } = require("./cache/memoryCache");
-const { cacheKey, snapshotResponse, entryToResponse } = require("./cache/entry");
+const { cacheKey, snapshotResponse, entryToResponse, storeIfNewer } = require("./cache/entry");
 const { discardBody, getOrigin } = require("../internal/http");
 
 const DEFAULT_RETRY_STATUS_CODES = [408, 425, 429, 500, 502, 503, 504];
@@ -1030,12 +1051,14 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
       entry = (await cacheCfg.store.get(key)) || null;
       if (entry) {
         const age = Date.now() - entry.storedAt;
-        if (age < cacheCfg.ttl) {
+        // no-cache / max-age=0+must-revalidate: never served fresh — revalidated
+        // conditionally on every use (fall through to the network call below).
+        if (age < cacheCfg.ttl && !entry.mustRevalidate) {
           emit("hit", ctx.url);
           state.cache = "hit";
           return finish(entryToResponse(entry));
         }
-        if (age < cacheCfg.ttl + cacheCfg.staleWhileRevalidate) {
+        if (!entry.mustRevalidate && age < cacheCfg.ttl + cacheCfg.staleWhileRevalidate) {
           emit("stale", ctx.url);
           state.cache = "stale";
           if (!revalidating.has(key)) {
@@ -1045,8 +1068,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
               try {
                 const res = await network(conditionalHeaders(staleEntry), undefined);
                 if (res.status === 304) {
+                  const vintageAt = staleEntry.storedAt;
                   staleEntry.storedAt = Date.now();
-                  await cacheCfg.store.set(key, staleEntry);
+                  // A concurrent request may have stored a fresher body while
+                  // this revalidation ran — a late 304 must not resurrect the
+                  // stale copy over it.
+                  await storeIfNewer(cacheCfg.store, key, staleEntry, vintageAt);
                   emit("revalidated", ctx.url);
                   await discardBody(res);
                 } else if (res.status === 200) {
@@ -1077,7 +1104,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
       // Surface the retry deadline as its own error, not retry internals.
       if (err instanceof DeadlineError || (err && err.name === "DeadlineError")) throw err;
       // The network failed but we still hold a usable copy: serve it (never for a deliberate abort).
-      if (entry && withinStaleIfError(entry) && !(signal && signal.aborted) && !(err && err.name === "AbortError")) {
+      if (entry && !entry.mustRevalidate && withinStaleIfError(entry) && !(signal && signal.aborted) && !(err && err.name === "AbortError")) {
         emit("stale-if-error", ctx.url);
         state.cache = "stale-if-error";
         return finish(entryToResponse(entry));
@@ -1107,7 +1134,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     }
 
     // The server answered, but with an error, and we still hold a usable copy.
-    if (useCache && entry && response.status >= 500 && withinStaleIfError(entry)) {
+    if (useCache && entry && !entry.mustRevalidate && response.status >= 500 && withinStaleIfError(entry)) {
       await discardBody(response);
       emit("stale-if-error", ctx.url);
       state.cache = "stale-if-error";
@@ -1116,11 +1143,14 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
 
     if (useCache) {
       if (response.status === 304 && entry) {
+        const vintageAt = entry.storedAt;
         entry.storedAt = Date.now();
         // A store hiccup must not fail a request whose fresh-enough body
         // is in hand — every other cache write swallows store errors too.
+        // storeIfNewer also refuses to clobber a concurrently-stored fresher
+        // body with this revalidated snapshot.
         try {
-          await cacheCfg.store.set(key, entry);
+          await storeIfNewer(cacheCfg.store, key, entry, vintageAt);
         } catch { /* keep serving the entry we have */ }
         emit("revalidated", ctx.url);
         state.cache = "revalidated";
@@ -3319,8 +3349,16 @@ async function downloadResumable(url, opts = {}) {
       // Range offsets count encoded bytes, so ask for an uncompressed body.
       if (!reqHeaders.has("accept-encoding")) reqHeaders.set("accept-encoding", "identity");
       if (loaded > 0) {
-        reqHeaders.set("range", `bytes=${loaded}-`);
-        if (validator) reqHeaders.set("if-range", validator);
+        if (!validator) {
+          // DL-2: no strong ETag / Last-Modified — an unvalidated Range could
+          // stitch two different files together and still pass every offset
+          // check. Restart from byte 0 instead of gambling.
+          chunks.length = 0;
+          loaded = 0;
+        } else {
+          reqHeaders.set("range", `bytes=${loaded}-`);
+          reqHeaders.set("if-range", validator);
+        }
       }
 
       const res = await fetchFn(url, { headers: reqHeaders, signal });
@@ -3376,6 +3414,20 @@ async function downloadResumable(url, opts = {}) {
         validator = etag && !etag.startsWith("W/") ? etag : res.headers.get("last-modified");
       }
 
+      // DL-1: a resume response may reveal the true total even when the first
+      // attempt couldn't (chunked body, no Content-Length). Without adopting
+      // it, a truncated resume passes the incomplete check and returns a
+      // silently short file as success.
+      if (total === null && !encoded && loaded > 0) {
+        const range = res.status === 206 ? parseContentRange(res.headers.get("content-range")) : null;
+        if (range && typeof range.total === "number") {
+          total = range.total;
+        } else {
+          const length = Number(res.headers.get("content-length"));
+          if (res.headers.has("content-length") && Number.isFinite(length)) total = loaded + length;
+        }
+      }
+
       if (maxBytes !== undefined && total !== null && total > maxBytes) {
         await res.body?.cancel?.().catch(() => {});
         throw new BodyTooLargeError(maxBytes);
@@ -3384,11 +3436,15 @@ async function downloadResumable(url, opts = {}) {
       if (!res.body || typeof res.body.getReader !== "function") {
         const buf = new Uint8Array(await res.arrayBuffer());
         if (maxBytes !== undefined && buf.byteLength > maxBytes) throw new BodyTooLargeError(maxBytes);
-        if (buffering) chunks.push(buf);
-        if (onChunk) onChunk(buf, { offset: loaded, loaded: loaded + buf.byteLength, total });
-        loaded += buf.byteLength;
-        total = total ?? loaded;
-        report();
+        if (buf.byteLength > 0) {
+          // A zero-length body (204, content-length 0) reports via the DL-3
+          // completion report below — an empty chunk event is just noise.
+          if (buffering) chunks.push(buf);
+          if (onChunk) onChunk(buf, { offset: loaded, loaded: loaded + buf.byteLength, total });
+          loaded += buf.byteLength;
+          total = total ?? loaded;
+          report();
+        }
       } else {
         const reader = res.body.getReader();
         const onAbort = () => reader.cancel(signal.reason).catch(() => {});
@@ -3411,6 +3467,11 @@ async function downloadResumable(url, opts = {}) {
           if (!finished) reader.cancel().catch(() => {});
         }
       }
+
+      // DL-3: a zero-byte body still reports its completion, like the upload
+      // and withProgress paths do — no events at all is indistinguishable
+      // from "progress broken".
+      if (loaded === 0 && total === 0) report();
 
       if (total !== null && loaded < total) {
         // Stream ended early without an error (some servers just close the socket).
@@ -3438,7 +3499,7 @@ async function downloadResumable(url, opts = {}) {
       let delayMs = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
       if (err instanceof HTTPError) {
         const headerMs = getWaitMsFromHeaders(err.response && err.response.headers);
-        if (headerMs !== null) delayMs = Math.min(headerMs, 60000);
+        if (headerMs !== null) delayMs = Math.min(headerMs, maxDelayMs);
       }
       attempt++;
       if (onRetry) onRetry(err, attempt, delayMs, { resumeFrom: loaded });
@@ -3734,17 +3795,17 @@ async function serializeMultipart(form) {
         throw new TypeError("reqkit: FormData entries must be strings or Blob/File values.");
       }
       // The boundary must not collide with entry VALUES (the framing lines
-      // contain it by design). Only values can cause a mis-parse.
-      const valueBytes = typeof value === "string" ? enc.encode(value) : null;
-      if (valueBytes && contains(valueBytes, enc.encode(boundary))) { ok = false; break; }
+      // contain it by design). Blob bytes are checked too: a Blob containing
+      // the boundary forges part framing exactly like a string can.
+      const valueBytes = typeof value === "string" ? enc.encode(value) : new Uint8Array(await value.arrayBuffer());
+      if (contains(valueBytes, enc.encode(boundary))) { ok = false; break; }
       if (typeof value === "string") {
         push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"\r\n\r\n`));
-        push(enc.encode(value));
+        push(valueBytes);
         push(enc.encode("\r\n"));
       } else {
         push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${escapeAttr(name)}"; filename="${escapeAttr(value.name ?? "blob")}"\r\nContent-Type: ${value.type || "application/octet-stream"}\r\n\r\n`));
-        const buf = new Uint8Array(await value.arrayBuffer());
-        push(buf);
+        push(valueBytes);
         push(enc.encode("\r\n"));
       }
     }
@@ -3799,9 +3860,49 @@ async function* chunks(source, signal) {
       reader.cancel().catch(() => {});
     }
   } else if (typeof body[Symbol.asyncIterator] === "function") {
-    for await (const chunk of body) {
-      signal?.throwIfAborted?.();
-      yield typeof chunk === "string" ? encoder.encode(chunk) : chunk;
+    // Manual it.next() loop, not for-await: a for-await pending next() on a
+    // stalled source ignores abort (nothing resolves it), so readLines/readSSE
+    // would hang forever despite the signal firing. Each read is raced against
+    // the abort; the losing read's source is closed via it.return().
+    const it = body[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        signal?.throwIfAborted?.();
+        const nextPromise = it.next();
+        let result;
+        let onAbort = null;
+        try {
+          if (signal) {
+            result = await Promise.race([
+              nextPromise,
+              new Promise((_, reject) => {
+                onAbort = () => reject(signal.reason ?? new Error("aborted"));
+                signal.addEventListener("abort", onAbort, { once: true });
+              }),
+            ]);
+          } else {
+            result = await nextPromise;
+          }
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+        if (result.done) return;
+        yield typeof result.value === "string" ? encoder.encode(result.value) : result.value;
+      }
+    } catch (err) {
+      if (signal?.aborted) throw signal.reason ?? err;
+      throw err;
+    } finally {
+      // Close the source whether we finished, the consumer broke out early, or
+      // the abort raced a stalled read — same contract as the getReader branch.
+      // NOT awaited: an iterator with a pending next() queues return() behind
+      // it (async-generator and Node stream iterators both do), which would
+      // deadlock the cleanup exactly like the bug this fixes.
+      try { Promise.resolve(it.return?.()).catch(() => {}); } catch { /* already closed */ }
+      if (signal?.aborted && typeof body.destroy === "function") {
+        // Node streams: destroy settles the pending read where return() can't.
+        try { body.destroy(signal.reason ?? undefined); } catch { /* already gone */ }
+      }
     }
   } else {
     throw new TypeError("reqkit streams: expected a Response, a ReadableStream or an async iterable");
@@ -4219,6 +4320,15 @@ function matchesUrl(matcher, url) {
     const u = new URL(url);
     if (matcher === u.pathname + u.search) return true;
     if (!String(matcher).includes("?") && matcher === u.pathname) return true;
+    // Same param set in a different order is the same resource — match it.
+    if (String(matcher).includes("?")) {
+      const [mPath, mQuery] = String(matcher).split("?");
+      if (mPath === u.pathname) {
+        const mParams = [...new URLSearchParams(mQuery).entries()].sort();
+        const uParams = [...u.searchParams.entries()].sort();
+        if (mParams.length === uParams.length && mParams.every(([k, v], i) => k === uParams[i][0] && v === uParams[i][1])) return true;
+      }
+    }
   } catch {
     // relative/odd URL — exact match only
   }
@@ -4321,11 +4431,27 @@ function createMockFetch() {
       headers[k] = v;
     });
 
+    // A Request object carries its body in input.body, not init.body — clone
+    // and read it so body assertions and replyWith(call => call.json) see what
+    // real fetch would have sent. (The mock never forwards the Request, so the
+    // clone is free to be consumed.)
+    let bodyValue = init.body;
+    if (
+      bodyValue === undefined &&
+      typeof input === "object" &&
+      typeof input.clone === "function" &&
+      input.body !== null &&
+      method !== "GET" &&
+      method !== "HEAD"
+    ) {
+      try { bodyValue = await input.clone().text(); } catch { bodyValue = undefined; }
+    }
+
     const call = {
       url,
       method,
       headers,
-      body: init.body,
+      body: bodyValue,
       signal,
       get json() {
         try {
@@ -4339,13 +4465,16 @@ function createMockFetch() {
 
     // Query-specific routes win over bare-pathname routes regardless of
     // registration order: "/search?q=special" must beat "/search".
-    const route =
-      routes.find(
-        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback) && typeof r.matcher === "string" && r.matcher.includes("?")
-      ) ||
-      routes.find(
-        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
-      );
+    // Within a pool, a route with an unconsumed `…Once` reply wins over an
+    // earlier plain fallback — otherwise a later .replyOnce on the same
+    // matcher would be dead code.
+    const matching = routes.filter(
+      (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
+    );
+    const poolOf = (pred) => matching.filter(pred);
+    const pick = (pool) => pool.find((r) => r.once.length > 0) || pool[0];
+    const queryPool = poolOf((r) => typeof r.matcher === "string" && r.matcher.includes("?"));
+    const route = queryPool.length > 0 ? pick(queryPool) : pick(matching);
     if (!route) {
       throw new Error(`createMockFetch: no mock registered for ${method} ${url}`);
     }

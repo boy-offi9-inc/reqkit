@@ -41,7 +41,28 @@ async function snapshotResponse(response, maxBodyBytes = DEFAULT_MAX_BODY_BYTES)
     storedAt: Date.now(),
     etag: response.headers.get("etag"),
     lastModified: response.headers.get("last-modified"),
+    // no-cache / max-age=0+must-revalidate: still storable, but every reuse
+    // needs a conditional revalidation — never served fresh from the cache.
+    mustRevalidate:
+      /\bno-cache\b/.test(cacheControl) ||
+      (/\bmax-age=0\b/.test(cacheControl) && /\bmust-revalidate\b/.test(cacheControl)),
   };
+}
+
+/**
+ * Writes a revalidated entry back, unless a concurrent request already stored
+ * something NEWER under the same key (a late 304 must not resurrect a stale
+ * body over a fresh one). `vintageAt` is the revalidated entry's PRE-bump
+ * storedAt: a current entry newer than that means the body this 304 refreshes
+ * is itself outdated. Returns true when the entry was stored.
+ */
+async function storeIfNewer(store, key, entry, vintageAt) {
+  try {
+    const current = await store.get(key);
+    if (current && Number(current.storedAt) > Number(vintageAt ?? entry.storedAt)) return false;
+  } catch { /* unreadable current entry — overwrite is the safe default */ }
+  await store.set(key, entry);
+  return true;
 }
 
 function entryToResponse(entry) {
@@ -52,4 +73,4 @@ function entryToResponse(entry) {
   });
 }
 
-module.exports = { cacheKey, snapshotResponse, entryToResponse, DEFAULT_MAX_BODY_BYTES };
+module.exports = { cacheKey, snapshotResponse, entryToResponse, storeIfNewer, DEFAULT_MAX_BODY_BYTES };

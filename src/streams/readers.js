@@ -25,9 +25,49 @@ async function* chunks(source, signal) {
       reader.cancel().catch(() => {});
     }
   } else if (typeof body[Symbol.asyncIterator] === "function") {
-    for await (const chunk of body) {
-      signal?.throwIfAborted?.();
-      yield typeof chunk === "string" ? encoder.encode(chunk) : chunk;
+    // Manual it.next() loop, not for-await: a for-await pending next() on a
+    // stalled source ignores abort (nothing resolves it), so readLines/readSSE
+    // would hang forever despite the signal firing. Each read is raced against
+    // the abort; the losing read's source is closed via it.return().
+    const it = body[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        signal?.throwIfAborted?.();
+        const nextPromise = it.next();
+        let result;
+        let onAbort = null;
+        try {
+          if (signal) {
+            result = await Promise.race([
+              nextPromise,
+              new Promise((_, reject) => {
+                onAbort = () => reject(signal.reason ?? new Error("aborted"));
+                signal.addEventListener("abort", onAbort, { once: true });
+              }),
+            ]);
+          } else {
+            result = await nextPromise;
+          }
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+        if (result.done) return;
+        yield typeof result.value === "string" ? encoder.encode(result.value) : result.value;
+      }
+    } catch (err) {
+      if (signal?.aborted) throw signal.reason ?? err;
+      throw err;
+    } finally {
+      // Close the source whether we finished, the consumer broke out early, or
+      // the abort raced a stalled read — same contract as the getReader branch.
+      // NOT awaited: an iterator with a pending next() queues return() behind
+      // it (async-generator and Node stream iterators both do), which would
+      // deadlock the cleanup exactly like the bug this fixes.
+      try { Promise.resolve(it.return?.()).catch(() => {}); } catch { /* already closed */ }
+      if (signal?.aborted && typeof body.destroy === "function") {
+        // Node streams: destroy settles the pending read where return() can't.
+        try { body.destroy(signal.reason ?? undefined); } catch { /* already gone */ }
+      }
     }
   } else {
     throw new TypeError("reqkit streams: expected a Response, a ReadableStream or an async iterable");

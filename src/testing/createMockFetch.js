@@ -36,6 +36,15 @@ function matchesUrl(matcher, url) {
     const u = new URL(url);
     if (matcher === u.pathname + u.search) return true;
     if (!String(matcher).includes("?") && matcher === u.pathname) return true;
+    // Same param set in a different order is the same resource — match it.
+    if (String(matcher).includes("?")) {
+      const [mPath, mQuery] = String(matcher).split("?");
+      if (mPath === u.pathname) {
+        const mParams = [...new URLSearchParams(mQuery).entries()].sort();
+        const uParams = [...u.searchParams.entries()].sort();
+        if (mParams.length === uParams.length && mParams.every(([k, v], i) => k === uParams[i][0] && v === uParams[i][1])) return true;
+      }
+    }
   } catch {
     // relative/odd URL — exact match only
   }
@@ -138,11 +147,27 @@ function createMockFetch() {
       headers[k] = v;
     });
 
+    // A Request object carries its body in input.body, not init.body — clone
+    // and read it so body assertions and replyWith(call => call.json) see what
+    // real fetch would have sent. (The mock never forwards the Request, so the
+    // clone is free to be consumed.)
+    let bodyValue = init.body;
+    if (
+      bodyValue === undefined &&
+      typeof input === "object" &&
+      typeof input.clone === "function" &&
+      input.body !== null &&
+      method !== "GET" &&
+      method !== "HEAD"
+    ) {
+      try { bodyValue = await input.clone().text(); } catch { bodyValue = undefined; }
+    }
+
     const call = {
       url,
       method,
       headers,
-      body: init.body,
+      body: bodyValue,
       signal,
       get json() {
         try {
@@ -156,13 +181,16 @@ function createMockFetch() {
 
     // Query-specific routes win over bare-pathname routes regardless of
     // registration order: "/search?q=special" must beat "/search".
-    const route =
-      routes.find(
-        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback) && typeof r.matcher === "string" && r.matcher.includes("?")
-      ) ||
-      routes.find(
-        (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
-      );
+    // Within a pool, a route with an unconsumed `…Once` reply wins over an
+    // earlier plain fallback — otherwise a later .replyOnce on the same
+    // matcher would be dead code.
+    const matching = routes.filter(
+      (r) => (r.method === "*" || r.method === method) && matchesUrl(r.matcher, url) && (r.once.length > 0 || r.fallback)
+    );
+    const poolOf = (pred) => matching.filter(pred);
+    const pick = (pool) => pool.find((r) => r.once.length > 0) || pool[0];
+    const queryPool = poolOf((r) => typeof r.matcher === "string" && r.matcher.includes("?"));
+    const route = queryPool.length > 0 ? pick(queryPool) : pick(matching);
     if (!route) {
       throw new Error(`createMockFetch: no mock registered for ${method} ${url}`);
     }

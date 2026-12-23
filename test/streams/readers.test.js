@@ -180,3 +180,17 @@ test("readNDJSON and readSSE accept maxLineLength; readSSE also caps one event's
   const many = Array.from({ length: 50 }, () => "data: 0123456789\n").join("") + "\n";
   await assert.rejects(collect(readSSE(streamOf([many]), { maxLineLength: 200 })), (e) => e.code === "LINE_TOO_LONG");
 });
+
+test("readLines: abort rejects a stalled async-iterable source instead of hanging (F1)", async () => {
+  const { Readable } = require("node:stream");
+  const { readLines } = require("../../src/streams/readers");
+  const r = new Readable({ read() {} }); // never pushes, never closes
+  const ctrl = new AbortController();
+  setTimeout(() => ctrl.abort(new Error("user abort")), 20);
+  await assert.rejects(
+    (async () => { for await (const l of readLines(r, { signal: ctrl.signal })) {} }),
+    (e) => /user abort/.test(e.message),
+  );
+  // and the Node stream must actually be destroyed
+  assert.ok(r.destroyed || r.readableEnded, "source must be released");
+});
