@@ -88,7 +88,12 @@ async function* paginatePages(fetchPage, opts = {}) {
   const MAX_SEEN = 10000;
   const cursorKey = (c) => {
     if (c !== null && typeof c === "object") {
-      try { return `json:${JSON.stringify(c)}`; } catch { return c; }
+      try {
+        // Stringify BigInt values too — a cursor like { offset: 0n } used to
+        // throw here and fall back to IDENTITY keying, so fresh-but-equal
+        // cursors never matched and an A->A' loop paged forever.
+        return `json:${JSON.stringify(c, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}`;
+      } catch { return c; } // circular/otherwise unstringifiable: identity keying
     }
     return c;
   };

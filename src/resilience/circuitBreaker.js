@@ -120,12 +120,21 @@ function createCircuitBreaker(opts = {}) {
     try {
       result = await fn();
     } catch (err) {
-      if (isFailure(err, true)) recordFailure(admittedGeneration);
+      // A THROWING isFailure predicate must not leak the probe slot: the old
+      // code skipped both recordFailure and the probe release, leaving probes
+      // at halfOpenMax forever — every later call (healthy ones included)
+      // threw CircuitOpenError(0), surviving cooldown after cooldown. An
+      // unpredictable predicate fails closed: treat the outcome as a failure.
+      let failed;
+      try { failed = isFailure(err, true); } catch { failed = true; }
+      if (failed) recordFailure(admittedGeneration);
       else if (probing) probes--; // e.g. an abort — free the probe slot
       throw err;
     }
 
-    if (isFailure(result, false)) recordFailure(admittedGeneration);
+    let resultFailed;
+    try { resultFailed = isFailure(result, false); } catch { resultFailed = true; }
+    if (resultFailed) recordFailure(admittedGeneration);
     else recordSuccess(admittedGeneration);
     return result;
   }

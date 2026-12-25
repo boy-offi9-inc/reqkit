@@ -18,13 +18,15 @@ function toBody(body, headers) {
   return JSON.stringify(body);
 }
 
-function buildResponse(status, body, extraHeaders) {
+function buildResponse(status, body, extraHeaders, method) {
   if (status < 200) {
     throw new TypeError(`createMockFetch: status ${status} cannot be mocked — the Response constructor rejects 1xx, and real fetch never surfaces them as Response objects either`);
   }
   const headers = new Headers(extraHeaders || undefined);
   const payload = BODYLESS.has(status) ? null : toBody(body, headers);
-  return new Response(payload, { status, headers });
+  // Real fetch never sends a body for HEAD — a mock that does would break
+  // callers relying on body === null semantics (F-7).
+  return new Response(method === "HEAD" ? null : payload, { status, headers });
 }
 
 function matchesUrl(matcher, url) {
@@ -36,6 +38,17 @@ function matchesUrl(matcher, url) {
     const u = new URL(url);
     if (matcher === u.pathname + u.search) return true;
     if (!String(matcher).includes("?") && matcher === u.pathname) return true;
+    // Full-URL matchers: same param set in a different order is the same
+    // resource — the path?query form already matches order-insensitively, so
+    // the absolute form must too.
+    if (String(matcher).includes("://")) {
+      const m = new URL(String(matcher));
+      if (m.origin === u.origin && m.pathname === u.pathname) {
+        const mParams = [...m.searchParams.entries()].sort();
+        const uParams = [...u.searchParams.entries()].sort();
+        if (mParams.length === uParams.length && mParams.every(([k, v], i) => k === uParams[i][0] && v === uParams[i][1])) return true;
+      }
+    }
     // Same param set in a different order is the same resource — match it.
     if (String(matcher).includes("?")) {
       const [mPath, mQuery] = String(matcher).split("?");
@@ -118,7 +131,7 @@ function createMockFetch() {
   function replyHandler(status, body, opts = {}) {
     return async (call) => {
       if (opts.delayMs) await abortableSleep(opts.delayMs, call.signal);
-      return buildResponse(status, body, opts.headers);
+      return buildResponse(status, body, opts.headers, call.method);
     };
   }
 
@@ -126,7 +139,7 @@ function createMockFetch() {
     return async (call) => {
       const out = await fn(call);
       if (out instanceof Response) return out;
-      return buildResponse(out.status ?? 200, out.body, out.headers);
+      return buildResponse(out.status ?? 200, out.body, out.headers, call.method);
     };
   }
 

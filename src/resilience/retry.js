@@ -13,15 +13,20 @@ async function snapshotResponse(response) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.byteLength;
-      chunks.push(value);
-      if (total > SNAPSHOT_CAP) {
+      // The cap must hold PER CHUNK too: a body delivered as one >=1 MB chunk
+      // (servers love to buffer a whole error page) used to be buffered whole.
+      const room = SNAPSHOT_CAP - total;
+      if (value.byteLength > room) {
+        const piece = value.subarray(0, Math.max(0, room));
+        if (piece.length) { chunks.push(piece); total += piece.byteLength; }
         // Fire-and-forget: on in-memory (mock) responses reader.cancel() can
         // never settle, and awaiting a handle-less promise lets Node exit
         // silently mid-flight. The dangling promise doesn't keep the loop alive.
         Promise.resolve(reader.cancel()).catch(() => {});
         break;
       }
+      total += value.byteLength;
+      chunks.push(value);
     }
     const body = new Uint8Array(total);
     let off = 0;
@@ -221,40 +226,47 @@ async function withRetry(fn, opts = {}) {
       }
 
       let result;
+      // Per-attempt race listeners MUST be removed once the race settles —
+      // loopSignal is often the caller's own long-lived signal (the signal-only
+      // path), and listeners registered per attempt here leaked forever
+      // (MaxListenersExceededWarning after ~11 calls with retries).
+      let onAbortRace = null;
+      let onDeadline = null;
+      const abortRace =
+        loopSignal && !loopSignal.aborted
+          ? [
+              new Promise((_, reject) => {
+                onAbortRace = () => reject(loopSignal.reason);
+                loopSignal.addEventListener("abort", onAbortRace, { once: true });
+              }),
+            ]
+          : [];
+      const deadlineRace =
+        deadlineAt === Infinity
+          ? []
+          : [
+              new Promise((_, reject) => {
+                onDeadline = () => reject(loopSignal.reason);
+                if (loopSignal.aborted) onDeadline();
+                else loopSignal.addEventListener("abort", onDeadline, { once: true });
+              }),
+            ];
       try {
-        // The caller's signal bounds the attempt even without a deadline: an
-        // uncooperative fn (one that ignores its chances to observe the
-        // signal) must not hold the caller hostage past their abort.
-        const abortRace =
-          loopSignal && !loopSignal.aborted
-            ? [
-                new Promise((_, reject) => {
-                  loopSignal.addEventListener("abort", () => reject(loopSignal.reason), { once: true });
-                }),
-              ]
-            : [];
         result = deadlineAt === Infinity && abortRace.length === 0
           ? await fn(attempt)
           : await Promise.race([
               fn(attempt),
-              ...(abortRace),
+              ...abortRace,
               // The deadline bounds the CALLER's promise, not just dispatches:
               // if the attempt is still in flight (or the fn ignores signals),
               // the caller settles with DeadlineError at the deadline and the
               // abandoned attempt's eventual outcome is discarded. Cooperative
               // fn implementations (they observe the signal createFetch wires
               // in) are genuinely cancelled; uncooperative ones are abandoned.
-              ...(deadlineAt === Infinity
-                ? []
-                : [
-                    new Promise((_, reject) => {
-                      const onDeadline = () => reject(loopSignal.reason);
-                      if (loopSignal.aborted) onDeadline();
-                      else loopSignal.addEventListener("abort", onDeadline, { once: true });
-                    }),
-                  ]),
+              ...deadlineRace,
             ]);
       } catch (err) {
+
         // A deadline abort during an attempt is terminal — never retried.
         if (loopSignal?.aborted) {
           throwReasonOr(loopSignal.reason, new RetryAbortedError(err));
@@ -274,6 +286,9 @@ async function withRetry(fn, opts = {}) {
           throw sleepErr;
         });
         continue;
+      } finally {
+        if (onAbortRace) loopSignal.removeEventListener("abort", onAbortRace);
+        if (onDeadline) loopSignal.removeEventListener("abort", onDeadline);
       }
 
       if (attempt >= retries || !wantsResultRetry(result, attempt)) return result;
@@ -293,9 +308,35 @@ async function withRetry(fn, opts = {}) {
         // bodyUsed=true per the fetch spec. The clone is drained into a
         // capped buffer so the tee can't hold the connection open; huge error
         // bodies give up the tail (headers/status stay exact either way).
-        onRetry(undefined, attempt, waitMs, { reason: "result", result: await snapshotResponse(result), status: result && result.status });
+        // snapshotResponse falls back to the ORIGINAL response when the body
+        // can't be cloned (locked/disturbed/mock) — in that case the body we
+        // hand the hook is the only copy, so it must NOT be cancelled, or the
+        // hook reads {done:true} with zero data (silent data loss).
+        let snapshot = null;
+        try {
+          snapshot = await snapshotResponse(result);
+          // Only a REAL Response whose clone() failed keeps its body: presets
+          // like retryAfterAware pass plain {status, headers, body} objects
+          // (no clone method) and their documented contract is that retried
+          // bodies are cancelled — snapshotting is impossible for them, so the
+          // original must still be discarded.
+          const isRealResponse = Boolean(result) && typeof result.clone === "function" && typeof result.status === "number";
+          const clonable = !(snapshot === result && isRealResponse);
+          try {
+            onRetry(undefined, attempt, waitMs, { reason: "result", result: snapshot, status: result && result.status });
+          } finally {
+            // The hook's own throw must not skip the discard (a held body is a
+            // held connection) — but the fallback path keeps its body.
+            if (clonable) await discardBody(result);
+          }
+          if (!clonable) { /* body intentionally left readable for the hook */ }
+        } catch (hookErr) {
+          // snapshotResponse itself never throws for Responses; surface hook throws.
+          throw hookErr;
+        }
+      } else {
+        await discardBody(result);
       }
-      await discardBody(result);
       await sleep(waitMs, loopSignal).catch((sleepErr) => {
         if (loopSignal?.aborted) throwReasonOr(loopSignal.reason, sleepErr);
         throw sleepErr;

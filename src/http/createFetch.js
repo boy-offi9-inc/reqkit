@@ -17,10 +17,17 @@ function wrapDownloadProgress(response, onProgress) {
   // background, so an abandoned response leaks nothing.
   try {
     const totalHeader = response.headers.get("content-length");
-    const total = totalHeader === null ? null : Number(totalHeader);
+    // A compressed body's Content-Length counts BYTES ON THE WIRE while `loaded`
+    // counts DECOMPRESSED bytes — percent would hit 100 early and loaded could
+    // far exceed total. No total when an encoding is active (mirrors
+    // downloadResumable/withProgress semantics).
+    const encHeader = response.headers.get("content-encoding");
+    const encoded = Boolean(encHeader) && encHeader.trim().toLowerCase() !== "identity";
+    const total = encoded ? null : totalHeader === null ? null : Number(totalHeader);
     let loaded = 0;
     const report = () => {
-      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
+      // total === 0 is a complete zero-byte body: 100%, not null.
+      const percent = total === 0 ? 100 : total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
       try {
         onProgress({ loaded, total, percent });
       } catch { /* a progress handler must not kill the stream */ }
@@ -35,6 +42,10 @@ function wrapDownloadProgress(response, onProgress) {
           const { done, value } = await source.read();
           if (done) {
             controller.close();
+            // A zero-byte body must still report completion — zero events is
+            // indistinguishable from broken progress (same rule as withProgress
+            // and downloadResumable).
+            if (loaded === 0 && total === 0) report();
             return;
           }
           loaded += value.byteLength;
@@ -126,7 +137,7 @@ const refreshStates = new WeakMap();
 function refreshStateFor(auth) {
   let state = refreshStates.get(auth);
   if (!state) {
-    state = { inflight: null, freshToken: undefined };
+    state = { inflight: null, freshToken: undefined, freshFor: undefined };
     refreshStates.set(auth, state);
   }
   return state;
@@ -385,7 +396,12 @@ function createFetch(defaults = {}) {
     // A concurrent 401 whose getToken resolved SLOWLY (after this refresh
     // already settled) must not start a second refresh: the token we just
     // obtained is the replacement for exactly this stale token.
-    if (state.freshToken !== undefined) {
+    // The memo is keyed to the token it replaces: concurrent 401s for the SAME
+    // stale token share one refresh, but a later 401 that used the REFRESHED
+    // token must refresh again — an unkeyed memo pinned the first fresh token
+    // forever, so refresh() never ran twice and auth failed permanently after
+    // the first rotation.
+    if (state.freshToken !== undefined && state.freshFor === tokenUsed) {
       emitEvent({ type: "auth", ...info, outcome: "reused" });
       return state.freshToken;
     }
@@ -395,6 +411,7 @@ function createFetch(defaults = {}) {
           const out = await authCfg.refresh({ token: tokenUsed, response });
           const fresh = typeof out === "string" && out ? out : await authCfg.getToken();
           state.freshToken = fresh;
+          state.freshFor = tokenUsed;
           return fresh;
         } finally {
           state.inflight = null;
@@ -439,6 +456,7 @@ function createFetch(defaults = {}) {
 
     const method = String(fetchInit.method || "GET").toUpperCase();
     const url = joinUrl(baseUrl, input, query);
+    state.init = fetchInit; // onError's ctx.init is defined even if we fail before ctx exists
     state.url = url;
     state.method = method;
     const credentialsAllowed = isTrustedTarget(url);
@@ -555,6 +573,16 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
             attempt: state.attempts,
             ...(retryInfo || {}),
           });
+          // The mutation contract: beforeRetry may mutate ctx.init.headers.
+          // When onRequest REPLACED the headers object, finalHeaders is a copy
+          // and the mutation used to be a silent no-op — sync the (set-based)
+          // state of ctx.init.headers over so the contract holds in both cases.
+          if (ctx.init.headers !== finalHeaders) {
+            const mutated = ctx.init.headers instanceof Headers ? ctx.init.headers : new Headers(ctx.init.headers);
+            for (const [k, v] of mutated) {
+              try { finalHeaders.set(k, v); } catch { /* immutable header — skip */ }
+            }
+          }
         }
         emitEvent({ type: "attempt", url: ctx.url, method: finalMethod, attempt: state.attempts });
         // A single request: rate limit → per-attempt timeout → fetch. `sig` is what cancels it —
@@ -570,7 +598,20 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
           const startedOne = Date.now();
           const res = await withTimeout(
             async (attemptSignal) => {
-              let attemptInit = { ...ctx.init, method: finalMethod, headers: netHeaders, signal: attemptSignal };
+              // Body-phase abort forwarding: withTimeout removes its external
+              // abort listener once fetch RESOLVES (headers in), so a caller
+              // abort AFTER the headers used to leave the body streaming to
+              // completion. Composing the caller's signal into the fetch
+              // signal lets undici forward aborts into the body natively —
+              // including mid-body — and Node removes those listeners when the
+              // body completes (verified: 0 leaked after 100 requests).
+              // Node <18.17/<20.3 has no AbortSignal.any: headers-phase-only
+              // forwarding stays (documented deviation).
+              let fetchSignal = attemptSignal;
+              if (sig && typeof AbortSignal.any === "function" && sig !== attemptSignal) {
+                fetchSignal = AbortSignal.any([attemptSignal, sig]);
+              }
+              let attemptInit = { ...ctx.init, method: finalMethod, headers: netHeaders, signal: fetchSignal };
               if (onUploadProgress && ctx.init.body != null) {
                 // A fresh counting stream per attempt: string/buffer/Blob bodies
                 // stay replayable, so retries keep working with upload progress.
@@ -729,6 +770,11 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
       return response;
     };
 
+    // Per-call cache:"no-cache" (ky parity): the cached entry may be USED but
+    // only after a conditional revalidation — a fresh hit or a blind stale
+    // serve is wrong. Previously only false/"no-store"/"reload" were
+    // recognized and "no-cache" silently served fresh from cache.
+    const perCallNoCache = cacheMode === "no-cache";
     if (useCache && cacheMode !== "reload") {
       if (pendingStores.has(key)) await pendingStores.get(key);
       entry = (await cacheCfg.store.get(key)) || null;
@@ -736,12 +782,12 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
         const age = Date.now() - entry.storedAt;
         // no-cache / max-age=0+must-revalidate: never served fresh — revalidated
         // conditionally on every use (fall through to the network call below).
-        if (age < cacheCfg.ttl && !entry.mustRevalidate) {
+        if (age < cacheCfg.ttl && !entry.mustRevalidate && !perCallNoCache) {
           emit("hit", ctx.url);
           state.cache = "hit";
           return finish(entryToResponse(entry));
         }
-        if (!entry.mustRevalidate && age < cacheCfg.ttl + cacheCfg.staleWhileRevalidate) {
+        if (!entry.mustRevalidate && !perCallNoCache && age < cacheCfg.ttl + cacheCfg.staleWhileRevalidate) {
           emit("stale", ctx.url);
           state.cache = "stale";
           if (!revalidating.has(key)) {
@@ -817,7 +863,7 @@ const { statusCodes, methods: _methods, retries = 2, shouldRetry: customShouldRe
     }
 
     // The server answered, but with an error, and we still hold a usable copy.
-    if (useCache && entry && !entry.mustRevalidate && response.status >= 500 && withinStaleIfError(entry)) {
+    if (useCache && entry && !entry.mustRevalidate && !perCallNoCache && response.status >= 500 && withinStaleIfError(entry)) {
       await discardBody(response);
       emit("stale-if-error", ctx.url);
       state.cache = "stale-if-error";
